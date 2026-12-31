@@ -1,6 +1,6 @@
 const defaultCards = ['1', '2', '3', '4', '5'];
 
-export function cardIds(ledger) {
+function allCardIds(ledger) {
   const added = [...ledger.values.keys()]
     .filter(key => key.startsWith('card:'))
     .map(key => key.slice(5))
@@ -8,6 +8,19 @@ export function cardIds(ledger) {
     .sort();
   return [...defaultCards, ...added];
 }
+
+export function isCardDeleted(ledger, id) {
+  return ledger.values.get('deleted-card:' + id) === true;
+}
+
+export function cardIds(ledger) {
+  return allCardIds(ledger).filter(id => !isCardDeleted(ledger, id));
+}
+
+export function deletedCardIds(ledger) {
+  return allCardIds(ledger).filter(id => isCardDeleted(ledger, id));
+}
+
 export const monthNow = () => {
   const now = new Date();
   return now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0');
@@ -86,7 +99,8 @@ export function purchases(ledger, card) {
 }
 
 export function recurringRules(ledger) {
-  return [...ledger.values].filter(([key, value]) => key.startsWith('recurring:') && value);
+  return [...ledger.values].filter(([key, value]) =>
+    key.startsWith('recurring:') && value && !isCardDeleted(ledger, value.card));
 }
 
 export function appliesToMonth(rule, month) {
@@ -111,6 +125,7 @@ export function bankPayments(ledger, month) {
 }
 
 export function payments(ledger, card, month) {
+  if (isCardDeleted(ledger, card)) return [];
   const months = new Map();
   const add = (month, amount) => months.set(month, (months.get(month) || 0) + amount);
   for (const [key, value] of ledger.values) {
@@ -137,6 +152,7 @@ export function bankEntry(ledger, amount) {
 export function balance(ledger) {
   const bank = ledger.values.get('bank');
   if (!bank) return null;
+  // 削除されたカードの支払い済み記録も、実際の引き落としとして残す。
   let amount = bank.amount;
   for (const [key, bill] of ledger.values) {
     if (key.startsWith('bill:') && bill?.paid && !bill.reflected && !bank.included.includes(key)) {

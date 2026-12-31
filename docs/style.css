@@ -130,6 +130,14 @@ input[type=checkbox], input[type=radio] { width: 18px; min-height: 18px; accent-
 #fields .row { align-items: end; }
 #fields .row + .row { margin-top: 2px; }
 #fields .row label { margin: 8px 0; }
+#fields .card-setting { gap: 10px; }
+#fields .card-setting button { margin-bottom: 8px; min-height: 46px; flex-shrink: 0; }
+#fields .deleted-card { align-items: center; padding: 6px 0; }
+.deleted-card span { overflow-wrap: anywhere; }
+.deleted-card button { flex-shrink: 0; }
+#fields .notice { padding: 12px; font-size: .92rem; }
+#fields .notice + .muted { margin-bottom: 16px; }
+dialog:has([data-action="settings"]) #submit { background: var(--danger); border-color: var(--danger); }
 #fields .muted { margin: 9px 0; }
 #fields h3 { margin: 18px 0 6px; }
 #fields fieldset { border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin: 14px 0; min-width: 0; overflow-wrap: anywhere; }

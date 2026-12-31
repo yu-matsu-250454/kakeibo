@@ -1,5 +1,5 @@
-import {cardIds, monthNow, shiftMonth, schedule, change, merge, cardName, purchases,
-  payments, bankEntry, balance, summary, validMonth, yen, recurringRules, bankPayments} from './ledger.js?v=2';
+import {cardIds, deletedCardIds, isCardDeleted, monthNow, shiftMonth, schedule, change, merge, cardName,
+  purchases, payments, bankEntry, balance, summary, validMonth, yen, recurringRules, bankPayments} from './ledger.js?v=3';
 import {readStatement} from './csv.js';
 import {Drive} from './drive.js';
 
@@ -141,13 +141,12 @@ function modal(title, html, submit, action = '保存する') {
   dialog.scrollTop = 0;
 }
 
-form.addEventListener('submit', async event => {
-  event.preventDefault();
+async function submitAction(action) {
   if (busy) return;
   $('error').textContent = '';
   lock(true);
   try {
-    await onSubmit(new FormData(form));
+    await action();
   } catch (error) {
     $('error').textContent = error.message;
   } finally {
@@ -157,6 +156,11 @@ form.addEventListener('submit', async event => {
       if (!pending) refresh();
     }
   }
+}
+
+form.addEventListener('submit', event => {
+  event.preventDefault();
+  return submitAction(() => onSubmit(new FormData(form)));
 });
 
 dialog.addEventListener('cancel', event => {
@@ -165,6 +169,7 @@ dialog.addEventListener('cancel', event => {
 
 function describe(key, value) {
   if (key === 'bank') return '銀行残高 ' + money(value.amount);
+  if (key.startsWith('deleted-card:')) return value ? '削除する' : '復元する';
   if (key.startsWith('recurring:')) return value ? value.title + '・' + money(value.amount) +
     '・' + period(value.start) + 'から' + (value.end ? period(value.end) + 'まで' : '') : '削除';
   if (key.startsWith('bill:')) return money(value.amount) +
@@ -204,6 +209,7 @@ function render() {
       }).join('') + '</section>';
     return;
   }
+  if (selected && isCardDeleted(ledger, selected)) selected = undefined;
   main.innerHTML = selected ? details() : home();
 }
 
@@ -226,16 +232,20 @@ function home() {
   ).join('');
   return '<div class="toolbar"><div class="month">' + btn('prev', '‹', '', 'arrow') +
     '<strong>' + period(month) + '</strong>' + btn('next', '›', '', 'arrow') + '</div>' +
-    (now ? btn('purchase', '＋ 支払い予定', '', 'primary') : btn('today', '今月に戻る')) + '</div>' +
+    (!now ? btn('today', '今月に戻る') : info.rows.length ? btn('purchase', '＋ 支払い予定', '', 'primary') :
+      btn('settings', 'カードを追加', '', 'primary')) + '</div>' +
     (now ? '<section class="hero"><div><h1>今月の引き落とし後の見込み額' +
     (info.missing ? '<span class="badge">暫定</span>' : '') + '</h1><div class="forecast ' +
     (info.forecast < 0 ? 'negative' : '') + '">' + forecast + '</div><small>' +
-    (info.bank === null ? '銀行残高を入力してください' : info.missing ? info.missing + '社の請求総額が未入力です' : '全社の請求額を反映済み') +
+    (info.bank === null ? '銀行残高を入力してください' : info.missing ? info.missing + '社の請求総額が未入力です' :
+      info.rows.length ? '全社の請求額を反映済み' : '銀行口座の支払い予定を反映済み') +
     '</small></div><div><div class="money-row"><span>銀行残高</span><strong>' + money(info.bank) + '</strong>' +
     btn('bank', '入力') + '</div><div class="money-row"><span>今月の未払い請求・予定</span><strong>' +
     money(info.due) + '</strong></div></div></section>' : '') +
-    '<div class="section-head row"><h2>カード別の支払い</h2>' + btn('initial', '初期設定', '', 'plain') +
-    '</div><section class="card-list">' + rows + '</section>' + bankPaymentList(info.direct);
+    '<div class="section-head row"><h2>カード別の支払い</h2>' +
+    (info.rows.length ? btn('initial', '初期設定', '', 'plain') : '') +
+    '</div><section class="card-list">' + (rows || '<p class="panel">設定からカードを追加または復元できます。</p>') +
+    '</section>' + bankPaymentList(info.direct);
 }
 
 function bankPaymentList(items) {
@@ -314,11 +324,15 @@ function paymentDialog(date, undo, directId) {
 
 function settings() {
   const ids = cardIds(ledger);
-  const names = ids.map((id, index) => field('card' + id, 'カード ' + (index + 1), cardName(ledger, id),
-    'text', 'maxlength="24"')).join('');
+  const names = ids.map((id, index) => '<div class="row card-setting">' +
+    field('card' + id, 'カード ' + (index + 1), cardName(ledger, id), 'text', 'maxlength="24"') +
+    btn('delete-card', '削除', id, 'negative') + '</div>').join('');
+  const deleted = deletedCardIds(ledger).map(id => '<div class="row deleted-card"><span>' +
+    label(id) + '</span>' + btn('restore-card', '復元', id) + '</div>').join('');
   modal('設定', '<h3>クレジットカード</h3>' + names +
     '<div id="newCardFields"></div>' +
     btn('add-card', '＋ クレジットカードを追加') +
+    (deleted ? '<h3>削除済みのカード</h3>' + deleted : '') +
     '<h3>定期支払い</h3>' + recurringList(recurringRules(ledger)) + btn('recurring', '＋ 定期支払いを追加'), data => {
     const updates = ids.map(id => ['card:' + id, data.get('card' + id).trim()])
       .filter(([key, value]) => value !== cardName(ledger, key.slice(5)));
@@ -327,6 +341,18 @@ function settings() {
     if (!updates.length) return dialog.close();
     return save(updates);
   });
+}
+
+function deleteCardDialog(id) {
+  const rows = payments(ledger, id, month);
+  const unpaid = rows.filter(row => !row.bill?.paid && (row.bill || row.installments));
+  const recurring = recurringRules(ledger).filter(([, rule]) => rule.card === id);
+  const affected = unpaid.length || recurring.length
+    ? '<p class="notice">未払いの請求・分割払いなどの予定 ' + unpaid.length + 'か月分、定期支払い ' +
+      recurring.length + '件が集計から外れます。</p>' : '';
+  modal('クレジットカードを削除', '<p>「' + label(id) + '」をカード一覧から削除します。</p>' +
+    affected + '<p class="muted">支払い済みの記録と銀行残高は保持されます。設定の「削除済みのカード」から復元できます。</p>' +
+    btn('settings', 'キャンセル'), () => save([['deleted-card:' + id, true]]), '削除する');
 }
 
 function showNewCard() {
@@ -351,7 +377,7 @@ function recurringList(rules) {
 
 function recurringDialog(key) {
   const existing = ledger.values.get(key);
-  const source = existing?.card || selected || '1';
+  const source = existing?.card || selected || cardIds(ledger)[0] || 'bank';
   const end = field('end', '終了月（任意）', existing?.end, 'month', 'min="2000-01" max="2099-12"', false);
   modal(existing ? '定期支払いを編集' : '定期支払いを追加',
     field('title', '支払い名', existing?.title, 'text', 'maxlength="50"') +
@@ -396,7 +422,7 @@ function purchaseDialog(key) {
   const previous = ledger.values.get(key);
   const type = previous?.kind || '分割';
   modal(previous ? '支払い予定の修正' : '支払い予定を追加',
-    cardSelect(previous?.card || selected || '1') + field('name', '買い物の名称', previous?.title, 'text', 'maxlength="50"') +
+    cardSelect(previous?.card || selected || cardIds(ledger)[0]) + field('name', '買い物の名称', previous?.title, 'text', 'maxlength="50"') +
     '<label>支払い方法<select name="kind"><option>分割</option><option>ボーナス</option></select></label>' +
     '<div class="row">' + field('start', '最初の支払い月', previous?.rows[0].month || month, 'month') +
     amount('monthly', '月額（円）', previous?.rows[0].amount, 1) + '</div>' +
@@ -429,7 +455,7 @@ function purchaseDialog(key) {
 }
 
 function initialDialog() {
-  const card = selected || '1';
+  const card = selected || cardIds(ledger)[0];
   modal('初期設定の支払い予定', cardSelect(card) +
     '<p class="muted">導入前の分割払い・ボーナス払いを登録します。毎月の請求は各カードの画面から入力します。</p>' +
     '<div id="initialRows"></div><div class="actions">' + btn('initial-add', '月を追加') +
@@ -553,27 +579,22 @@ document.addEventListener('click', async event => {
   if (action === 'disconnect') return disconnect();
   if (action === 'close') return dialog.close();
   if (action === 'sync') return refresh(true);
-  if (action === 'retry') {
-    lock(true);
-    await save();
-    lock(false);
-    render();
-    if (!pending) refresh();
-    return;
-  }
+  if (action === 'retry') return submitAction(() => save());
   if (!ledger || warning || pending || !navigator.onLine) return;
   if (action === 'resolve') return conflictDialog(Number(value));
   if (action === 'settings' || action === 'rename') return settings();
   if (action === 'add-card') return showNewCard();
-  if (action === 'recurring') {
+  if (['recurring', 'delete-card', 'restore-card'].includes(action)) {
     if ($('newCardFields') && fields.querySelector('input:invalid, input[name="newCard"]')) {
-      $('error').textContent = 'カード名を入力して保存してから、定期支払いを追加してください。';
+      $('error').textContent = 'カード名を入力して保存してから、もう一度操作してください。';
       return;
     }
     if ($('newCardFields') && cardIds(ledger).some(id => form.elements['card' + id].value !== cardName(ledger, id))) {
       $('error').textContent = 'カード名の変更を先に保存してください。';
       return;
     }
+    if (action === 'delete-card') return deleteCardDialog(value);
+    if (action === 'restore-card') return submitAction(() => save([['deleted-card:' + value, false]]));
     return recurringDialog(value);
   }
   if (action === 'remove-recurring') return modal('定期支払いを削除',
