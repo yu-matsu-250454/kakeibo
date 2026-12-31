@@ -70,6 +70,8 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .negative, #error { color: var(--danger); }
 .hero .negative { color: #ffb7ac; }
 .section-head { margin: 30px 0 12px; }
+.income-row > strong { white-space: nowrap; }
+#fields > .actions { margin: 8px 0; }
 .panel, .card-list, .welcome, .notice {
   border: 1px solid var(--line);
   border-radius: 18px;
@@ -166,6 +168,11 @@ fieldset legend { padding: 0 5px; }
   .card-row > span:nth-child(5) { grid-column: 3; grid-row: 1 / 3; }
   .panel, .welcome, .notice { padding: 18px; }
   .panel .row { flex-wrap: wrap; }
+  .section-head { flex-wrap: wrap; gap: 8px; }
+  .section-head .actions button { font-size: .88rem; padding-inline: 10px; }
+  .income-row .actions { margin-top: 0; }
+  .hero .money-row span { font-size: .9rem; }
+  .hero .money-row { gap: 7px; }
   #fields .row:has(input[type=month]) { flex-wrap: wrap; }
   #fields .row:has(input[type=month]) label { min-width: 122px; }
   .section-head { margin-top: 22px; }

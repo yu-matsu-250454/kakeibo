@@ -1,6 +1,6 @@
 import {cardIds, deletedCardIds, isCardDeleted, monthNow, shiftMonth, schedule, change, merge, cardName,
-  purchases, payments, bankEntry, balance, summary, validMonth, yen, recurringRules, bankPayments,
-  paymentDay, withdrawalDay} from './ledger.js?v=4';
+  purchases, payments, bankEntry, balance, projectedSummary, validMonth, yen, recurringRules, bankPayments,
+  paymentDay, withdrawalDay, salaryStart, incomeRules, incomeForMonth, appliesToMonth} from './ledger.js?v=5';
 import {readStatement} from './csv.js';
 import {Drive} from './drive.js';
 
@@ -171,6 +171,9 @@ dialog.addEventListener('cancel', event => {
 
 function describe(key, value) {
   if (key === 'bank') return '銀行残高 ' + money(value.amount);
+  if (key.startsWith('income:')) return value ? value.title + '・' + money(value.amount) + '・' + period(value.start) : '削除';
+  if (key.startsWith('receipt:')) return value.title + '・' + money(value.amount) +
+    (value.received ? '・入金済み' : '・入金予定');
   if (key.startsWith('payment-day:')) return '支払日 ' + dayLabel(value);
   if (key.startsWith('deleted-card:')) return value ? '削除する' : '復元する';
   if (key.startsWith('recurring:')) return value ? value.title + '・' + money(value.amount) +
@@ -204,6 +207,7 @@ function render() {
       ledger.conflicts.map(({key, choices}, i) => {
         const [type, card, date] = key.split(':');
         const title = type === 'bank' ? '銀行残高' : type === 'purchase' ? '支払い予定' :
+          type === 'income' || type === 'receipt' ? '収入' + (date ? '・' + period(date) : '') :
           type === 'recurring' || card.startsWith('bank-') ? '定期支払い' :
           label(card) + (date ? '・' + period(date) : '');
         return '<div class="row"><div><strong>' + title + '</strong><p>' +
@@ -221,10 +225,28 @@ function paymentAmount(bill, amount) {
   return '<small>' + title + '</small><strong>' + money(amount) + '</strong>';
 }
 
-function home() {
-  const info = summary(ledger, month);
-  const now = month === monthNow();
+function balancePanel(info, currentMonth) {
+  if (month < currentMonth) return '';
+  const now = month === currentMonth;
   const forecast = info.forecast === null ? '—' : money(info.forecast);
+  const title = now ? '今月の引き落とし後の見込み額' : Number(month.slice(5)) + '月末の見込み残高';
+  const note = info.bank === null ? '銀行残高を入力してください' : !now ?
+    period(currentMonth) + 'からの入金予定と未払い分を反映' :
+    info.missing ? info.missing + '社の請求総額が未入力です' :
+    info.rows.length ? '全社の請求額を反映済み' : '銀行口座の支払い予定を反映済み';
+  return '<section class="hero"><div><h1>' + title +
+    (info.missing || info.provisional ? '<span class="badge">暫定</span>' : '') + '</h1><div class="forecast ' +
+    (info.forecast < 0 ? 'negative' : '') + '">' + forecast + '</div><small>' + note + '</small></div>' +
+    '<div><div class="money-row"><span>現在の銀行残高</span><strong>' + money(info.bank) + '</strong>' +
+    (now ? btn('bank', '入力') : '') + '</div><div class="money-row"><span>この月の入金予定</span><strong>' +
+    money(info.incoming) + '</strong></div><div class="money-row"><span>この月の未払い請求・予定</span><strong>' +
+    money(info.due) + '</strong></div></div></section>';
+}
+
+function home() {
+  const currentMonth = monthNow();
+  const info = projectedSummary(ledger, month, currentMonth);
+  const now = month === currentMonth;
   const rows = info.rows.map(({card, bill, amount, unpaid, day}) =>
     '<button type="button" class="card-row" data-action="detail" data-value="' + card + '">' +
     '<span><strong>' + label(card) + '</strong><small>' +
@@ -238,18 +260,29 @@ function home() {
     '<strong>' + period(month) + '</strong>' + btn('next', '›', '', 'arrow') + '</div>' +
     (!now ? btn('today', '今月に戻る') : info.rows.length ? btn('purchase', '＋ 支払い予定', '', 'primary') :
       btn('settings', 'カードを追加', '', 'primary')) + '</div>' +
-    (now ? '<section class="hero"><div><h1>今月の引き落とし後の見込み額' +
-    (info.missing ? '<span class="badge">暫定</span>' : '') + '</h1><div class="forecast ' +
-    (info.forecast < 0 ? 'negative' : '') + '">' + forecast + '</div><small>' +
-    (info.bank === null ? '銀行残高を入力してください' : info.missing ? info.missing + '社の請求総額が未入力です' :
-      info.rows.length ? '全社の請求額を反映済み' : '銀行口座の支払い予定を反映済み') +
-    '</small></div><div><div class="money-row"><span>銀行残高</span><strong>' + money(info.bank) + '</strong>' +
-    btn('bank', '入力') + '</div><div class="money-row"><span>今月の未払い請求・予定</span><strong>' +
-    money(info.due) + '</strong></div></div></section>' : '') +
+    balancePanel(info, currentMonth) + incomePanel(info.income) +
     '<div class="section-head row"><h2>カード別の支払い</h2>' +
     (info.rows.length ? btn('initial', '初期設定', '', 'plain') : '') +
     '</div><section class="card-list">' + (rows || '<p class="panel">設定からカードを追加または復元できます。</p>') +
     '</section>' + bankPaymentList(info.direct);
+}
+
+function incomePanel(items) {
+  const total = items.reduce((sum, item) => sum + item.amount, 0);
+  const rows = items.map(item => {
+    const key = 'income:' + item.id;
+    const kind = item.kind === 'temporary' ? '臨時収入' : '定期収入';
+    const status = item.received ? '入金済み' : '入金予定';
+    const edit = ledger.values.get(key) ? btn('income-edit', '編集', key) : '';
+    const action = item.received ? btn('income-undo', '入金を取消', item.id) :
+      btn('income-receive', '入金済みにする', item.id);
+    return '<div class="row income-row"><div><strong>' + esc(item.title) + '</strong><br><small>' +
+      kind + '・' + status + '</small></div><strong>' + money(item.amount) + '</strong>' +
+      '<div class="actions">' + edit + action + '</div></div>';
+  }).join('');
+  return '<div class="section-head row"><h2>収入' + (items.length ? ' ' + money(total) : '') + '</h2>' +
+    '<div class="actions">' + btn('income-regular', '＋ 定期収入') + btn('income-once', '＋ 臨時収入') +
+    '</div></div>' + (rows ? '<section class="panel">' + rows + '</section>' : '');
 }
 
 function bankPaymentList(items) {
@@ -290,7 +323,7 @@ function details() {
 
 function bankDialog() {
   modal('銀行残高の入力', amount('balance', '銀行で確認した現在の残高（円）', balance(ledger), -999999999999) +
-    '<p class="muted">支払い済みの請求を反映した、現在の残高を入力してください。</p>',
+    '<p class="muted">支払い済みの請求と入金済みの収入を反映した、現在の残高を入力してください。</p>',
     data => save([['bank', bankEntry(ledger, Number(data.get('balance')))]]));
 }
 
@@ -308,23 +341,94 @@ function paymentDialog(date, undo, directId) {
   const key = 'bill:' + (directId || selected) + ':' + date;
   const bill = directId ? bankPayments(ledger, date).find(item => item.id === directId) : ledger.values.get(key);
   const bank = balance(ledger);
-  const included = ledger.values.get('bank')?.included.includes(key);
   const intro = '<p>' + (directId ? esc(bill.title) : label(selected)) + '・' + period(date) + '・' + money(bill.amount) + '</p>';
   if (undo) {
     return modal('支払いを取り消す', intro + '<p class="muted">請求を未払いに戻します。銀行残高を手入力で更新した場合は、残高も確認してください。</p>',
       () => save([[key, {...bill, paid: false, reflected: false}]]), '取り消す');
   }
   if (bank === null) return bankDialog();
-  modal('支払い済みにする', intro +
+  confirmBankUpdate(key, bill, intro, false);
+}
+
+function confirmBankUpdate(key, item, intro, incoming) {
+  const bank = balance(ledger);
+  const included = ledger.values.get('bank')?.included.includes(key);
+  const action = incoming ? '入金済みにする' : '支払い済みにする';
+  const amount = incoming ? item.amount : -item.amount;
+  const update = incoming ? {received: true} : {paid: true};
+  modal(action, intro +
     '<label class="check"><input type="checkbox" name="reflected">銀行残高に反映済み</label>' +
-    '<p class="muted">引き落とし後の銀行残高を入力済みの場合に選択してください。</p>' +
+    '<p class="muted">' + (incoming ? '入金' : '引き落とし') + '後の銀行残高を入力済みの場合に選択してください。</p>' +
     '<div class="money-row"><span>処理後の銀行残高</span><strong id="after"></strong></div>',
-    data => save([[key, {...bill, paid: true, reflected: data.has('reflected')}]]), '支払い済みにする');
+    data => save([[key, {...item, ...update, reflected: data.has('reflected')}]]), action);
   const checkbox = form.elements.reflected;
   checkbox.checked = Boolean(included);
   checkbox.disabled = Boolean(included);
-  const update = () => $('after').textContent = money(checkbox.checked ? bank : bank - bill.amount);
-  checkbox.onchange = update;
+  const preview = () => $('after').textContent = money(checkbox.checked ? bank : bank + amount);
+  checkbox.onchange = preview;
+  preview();
+}
+
+function receiptDialog(id, undo) {
+  const item = incomeForMonth(ledger, month).find(entry => entry.id === id);
+  const key = 'receipt:' + id + ':' + month;
+  const intro = '<p>' + esc(item.title) + '・' + period(month) + '・' + money(item.amount) + '</p>';
+  if (undo) {
+    return modal('入金を取り消す', intro + '<p class="muted">入金済みの記録を取り消します。手入力した銀行残高も確認してください。</p>',
+      () => save([[key, {...item, received: false, reflected: false}]]), '取り消す');
+  }
+  if (balance(ledger) === null) return bankDialog();
+  confirmBankUpdate(key, item, intro, true);
+}
+
+function incomeDialog(key, temporary = false) {
+  const existing = ledger.values.get(key);
+  const once = existing ? existing.kind === 'temporary' : temporary;
+  const kind = existing?.kind || (once ? 'temporary' : 'salary');
+  const title = (once ? '臨時収入' : '定期収入') + (existing ? 'を編集' : 'を追加');
+  const start = existing?.start || (once ? month : salaryStart);
+  const interval = once ? '' :
+    '<label>種類<select name="kind"><option value="salary">給与</option><option value="regular">その他の定期収入</option></select></label>' +
+    '<label>頻度<select name="interval"><option value="monthly">毎月</option><option value="annual">毎年</option></select></label>';
+  const dates = field('start', once ? '入金月' : '開始月', start, 'month', 'min="2000-01" max="2099-12"') +
+    (once ? '' : field('end', '終了月（任意）', existing?.end, 'month', 'min="2000-01" max="2099-12"', false));
+  modal(title, interval + field('title', '収入名', existing?.title || (once ? '' : '給与'), 'text', 'maxlength="50"') +
+    amount('amount', '入金額（円）', existing?.amount, 1) + '<div class="row">' + dates + '</div>' +
+    (once ? '' : '<p class="muted" id="incomeHint"></p>') +
+    (existing ? btn('remove-income', '収入を削除', key, 'plain negative') : ''), async data => {
+    const rule = {
+      kind: once ? 'temporary' : data.get('kind'),
+      title: data.get('title').trim(),
+      amount: Number(data.get('amount')),
+      start: data.get('start'),
+      end: data.get('end') || '',
+      interval: once ? 'once' : data.get('interval')
+    };
+    if (!rule.title) throw new Error('収入名を入力してください。');
+    if (!yen(rule.amount) || rule.amount <= 0) throw new Error('入金額を確認してください。');
+    if (!validMonth(rule.start) || (rule.end && (!validMonth(rule.end) || rule.end < rule.start))) {
+      throw new Error('入金月と終了月を確認してください。');
+    }
+    if (rule.kind === 'salary' && rule.start < salaryStart) throw new Error('給与の開始月は2027年2月以降です。');
+    await save([[key || 'income:' + crypto.randomUUID(), rule]]);
+    if (!pending && (!existing || !appliesToMonth(rule, month))) month = rule.start;
+  });
+  if (once) return;
+  form.elements.kind.value = kind;
+  form.elements.interval.value = existing?.interval || 'monthly';
+  const update = () => {
+    const salary = form.elements.kind.value === 'salary';
+    form.elements.start.min = salary ? salaryStart : '2000-01';
+    if (salary && form.elements.start.value < salaryStart) form.elements.start.value = salaryStart;
+    $('incomeHint').textContent = (salary ? '給与は2027年2月以降に反映します。' : '') +
+      '終了月を空欄にすると継続します。';
+  };
+  form.elements.kind.onchange = () => {
+    const salary = form.elements.kind.value === 'salary';
+    if (!existing && ['', '給与'].includes(form.elements.title.value)) form.elements.title.value = salary ? '給与' : '';
+    if (!existing) form.elements.start.value = salary ? salaryStart : month;
+    update();
+  };
   update();
 }
 
@@ -346,12 +450,19 @@ function settings() {
     btn('delete-card', '削除', id, 'negative') + '</div>').join('');
   const deleted = deletedCardIds(ledger).map(id => '<div class="row deleted-card"><span>' +
     label(id) + '</span>' + btn('restore-card', '復元', id) + '</div>').join('');
+  const incomes = incomeRules(ledger).map(([key, rule]) => '<div class="row recurring-row"><div><strong>' +
+    esc(rule.title) + '</strong><br><small>' + (rule.interval === 'once' ? '臨時収入' :
+      rule.interval === 'monthly' ? '毎月' : '毎年') + ' ' + money(rule.amount) + '<br>' +
+    period(rule.start) + (rule.interval === 'once' ? '' : 'から' + (rule.end ? period(rule.end) + 'まで' : '')) +
+    '</small></div>' + btn('income-edit', '編集', key) + '</div>').join('');
   modal('設定', '<h3>クレジットカード</h3>' +
     '<p class="muted">毎月の支払日を選びます。該当日がない月は月末に表示します。</p>' + names +
     '<div id="newCardFields"></div>' +
     btn('add-card', '＋ クレジットカードを追加') +
     (deleted ? '<h3>削除済みのカード</h3>' + deleted : '') +
-    '<h3>定期支払い</h3>' + recurringList(recurringRules(ledger)) + btn('recurring', '＋ 定期支払いを追加'), data => {
+    '<h3>定期支払い</h3>' + recurringList(recurringRules(ledger)) + btn('recurring', '＋ 定期支払いを追加') +
+    '<h3>収入</h3>' + incomes + '<div class="actions">' + btn('income-regular', '＋ 定期収入') +
+    btn('income-once', '＋ 臨時収入') + '</div>', data => {
     const updates = ids.map(id => ['card:' + id, data.get('card' + id).trim()])
       .filter(([key, value]) => value !== cardName(ledger, key.slice(5)));
     if (updates.some(([, value]) => !value)) throw new Error('カード名を入力してください。');
@@ -614,7 +725,7 @@ document.addEventListener('click', async event => {
   if (action === 'resolve') return conflictDialog(Number(value));
   if (action === 'settings' || action === 'rename') return settings();
   if (action === 'add-card') return showNewCard();
-  if (['recurring', 'delete-card', 'restore-card'].includes(action)) {
+  if (['recurring', 'delete-card', 'restore-card', 'income-regular', 'income-once', 'income-edit'].includes(action)) {
     if ($('newCardFields') && fields.querySelector('input:invalid, input[name="newCard"]')) {
       $('error').textContent = 'カード名を入力して保存してから、もう一度操作してください。';
       return;
@@ -627,8 +738,13 @@ document.addEventListener('click', async event => {
     }
     if (action === 'delete-card') return deleteCardDialog(value);
     if (action === 'restore-card') return submitAction(() => save([['deleted-card:' + value, false]]));
+    if (action.startsWith('income-')) return incomeDialog(value, action === 'income-once');
     return recurringDialog(value);
   }
+  if (action === 'income-receive' || action === 'income-undo') return receiptDialog(value, action === 'income-undo');
+  if (action === 'remove-income') return modal('収入を削除',
+    '<p>「' + esc(ledger.values.get(value).title) + '」の入金予定を削除します。入金済みの記録は残ります。</p>',
+    () => save([[value, null]]), '削除する');
   if (action === 'remove-recurring') return modal('定期支払いを削除',
     '<p>' + esc(ledger.values.get(value).title) + 'の定期支払いを削除します。支払い済みの記録は残ります。</p>',
     () => save([[value, null]]), '削除する');

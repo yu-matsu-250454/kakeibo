@@ -34,6 +34,7 @@ export function shiftMonth(month, distance) {
 
 export const validMonth = value => /^20\d\d-(0[1-9]|1[0-2])$/.test(value);
 export const yen = value => Number.isSafeInteger(value) && Math.abs(value) <= 999999999999;
+export const salaryStart = '2027-02';
 
 export function schedule(start, amount, count) {
   if (!validMonth(start) || !yen(amount) || !Number.isInteger(count) || count < 1 || count > 120) {
@@ -117,8 +118,30 @@ export function recurringRules(ledger) {
 }
 
 export function appliesToMonth(rule, month) {
-  return rule.start <= month && (!rule.end || month <= rule.end) &&
-    (rule.interval === 'monthly' || month.slice(5) === rule.start.slice(5));
+  if (month < rule.start || (rule.end && month > rule.end)) return false;
+  if (rule.interval === 'once') return month === rule.start;
+  return rule.interval === 'monthly' || month.slice(5) === rule.start.slice(5);
+}
+
+export function incomeRules(ledger) {
+  return [...ledger.values].filter(([key, value]) => key.startsWith('income:') && value);
+}
+
+export function incomeForMonth(ledger, month) {
+  const items = new Map();
+  for (const [key, rule] of incomeRules(ledger)) {
+    if (rule.kind === 'salary' && month < salaryStart) continue;
+    if (!appliesToMonth(rule, month)) continue;
+    const id = key.slice('income:'.length);
+    items.set(id, {id, title: rule.title, kind: rule.kind, amount: rule.amount, received: false});
+  }
+  // 入金済みの金額は、定期収入の変更や削除後もその月の記録として保持する。
+  for (const [key, value] of ledger.values) {
+    if (!key.startsWith('receipt:') || !key.endsWith(':' + month) || !value?.received) continue;
+    const id = key.split(':')[1];
+    items.set(id, {id, ...value});
+  }
+  return [...items.values()];
 }
 
 // 口座引き落としは定期支払いごとに独立した請求として記録する。
@@ -158,7 +181,8 @@ export function payments(ledger, card, month) {
 }
 
 export function bankEntry(ledger, amount) {
-  const included = [...ledger.values].filter(([key, value]) => key.startsWith('bill:') && value?.paid);
+  const included = [...ledger.values].filter(([key, value]) =>
+    (key.startsWith('bill:') && value?.paid) || (key.startsWith('receipt:') && value?.received));
   return {amount, included: included.map(([key]) => key).sort()};
 }
 
@@ -167,16 +191,18 @@ export function balance(ledger) {
   if (!bank) return null;
   // 削除されたカードの支払い済み記録も、実際の引き落としとして残す。
   let amount = bank.amount;
-  for (const [key, bill] of ledger.values) {
-    if (key.startsWith('bill:') && bill?.paid && !bill.reflected && !bank.included.includes(key)) {
-      amount -= bill.amount;
-    }
+  for (const [key, entry] of ledger.values) {
+    if (!entry || entry.reflected || bank.included.includes(key)) continue;
+    if (key.startsWith('bill:') && entry.paid) amount -= entry.amount;
+    if (key.startsWith('receipt:') && entry.received) amount += entry.amount;
   }
   return amount;
 }
 
 export function summary(ledger, month) {
   const bank = balance(ledger);
+  const income = incomeForMonth(ledger, month);
+  const incoming = income.reduce((sum, item) => sum + (item.received ? 0 : item.amount), 0);
   const direct = bankPayments(ledger, month);
   let due = direct.reduce((sum, item) => sum + (item.paid ? 0 : item.amount), 0);
   let missing = 0;
@@ -191,5 +217,21 @@ export function summary(ledger, month) {
   });
   // 同じ引き落とし日のカードは、登録順のまま表示する。
   rows.sort((a, b) => (a.day ?? 32) - (b.day ?? 32));
-  return {bank, due, missing, rows, direct, forecast: bank === null ? null : bank - due};
+  const forecast = bank === null ? null : bank + incoming - due;
+  return {bank, due, missing, rows, direct, income, incoming, forecast};
+}
+
+// 将来月の見込みは、現在の銀行残高に今月から対象月までの未反映分を加減する。
+export function projectedSummary(ledger, month, currentMonth) {
+  const result = summary(ledger, month);
+  if (month < currentMonth) return {...result, forecast: null};
+  if (result.bank === null || month === currentMonth) return result;
+  let forecast = result.forecast;
+  let provisional = result.missing > 0;
+  for (let cursor = currentMonth; cursor < month; cursor = shiftMonth(cursor, 1)) {
+    const previous = summary(ledger, cursor);
+    forecast += previous.incoming - previous.due;
+    provisional ||= previous.missing > 0;
+  }
+  return {...result, forecast, provisional};
 }
