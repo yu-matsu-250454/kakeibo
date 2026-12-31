@@ -1,5 +1,5 @@
-const name = 'kakeibo-shell-v9';
-const shell = ['./', './index.html', './app.js?v=9', './ledger.js?v=9', './calendar.js?v=7', './csv.js', './drive.js', './style.css?v=9',
+const name = 'kakeibo-shell-v10';
+const shell = ['./', './index.html', './app.js?v=10', './ledger.js?v=10', './calendar.js?v=7', './csv.js', './drive.js', './style.css?v=10',
   './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', event => {

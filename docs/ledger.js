@@ -198,11 +198,12 @@ export function payments(ledger, card, ...requestedMonths) {
   });
 }
 
-export function cashTransactions(ledger) {
+// 旧版で登録された現金取引は、残高を再入力するまで引き続き反映する。
+function cashTransactions(ledger) {
   return [...ledger.values].filter(([key, item]) => key.startsWith('cash-move:') && item);
 }
 
-export function cashDelta(item) {
+function cashDelta(item) {
   return item.type === 'spend' || item.type === 'deposit' ? -item.amount : item.amount;
 }
 
@@ -248,6 +249,7 @@ export function balance(ledger) {
 
 export function summary(ledger, month) {
   const bank = balance(ledger);
+  const cash = cashBalance(ledger);
   // 請求月と実際の入出金月を区別し、月をまたぐ予定も移動先で一度だけ集計する。
   const months = [shiftMonth(month, -1), month, shiftMonth(month, 1)];
   const inMonth = item => (item.date?.slice(0, 7) ?? item.month) === month;
@@ -271,11 +273,11 @@ export function summary(ledger, month) {
   rows.sort(byDate);
   const missing = new Set(charges.filter(row => !row.bill).map(row => row.card)).size;
   for (const row of charges) if (!row.bill?.paid) due += row.amount;
-  const forecast = bank === null ? null : bank + incoming - due;
-  return {bank, due, missing, rows, charges, direct, income, incoming, forecast};
+  const forecast = bank === null ? null : bank + (cash ?? 0) + incoming - due;
+  return {bank, cash, due, missing, rows, charges, direct, income, incoming, forecast};
 }
 
-// 将来月の見込みは、現在の銀行残高に今月から対象月までの未反映分を加減する。
+// 現在の銀行残高と手持ち現金は一度だけ加え、将来月には各月の入出金差額を積み上げる。
 export function projectedSummary(ledger, month, currentMonth) {
   const result = summary(ledger, month);
   if (month < currentMonth) return {...result, forecast: null};
