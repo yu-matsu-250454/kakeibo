@@ -1,3 +1,5 @@
+import {scheduledDate} from './calendar.js?v=7';
+
 const defaultCards = ['1', '2', '3', '4', '5'];
 
 function allCardIds(ledger) {
@@ -100,15 +102,21 @@ export function paymentDay(ledger, card) {
   return Number.isInteger(day) && day >= 1 && day <= 31 ? day : null;
 }
 
-export function withdrawalDay(ledger, card, month) {
-  return dayInMonth(paymentDay(ledger, card), month);
+export function paymentHoliday(ledger, card) {
+  return ledger.values.get('payment-holiday:' + card) || '';
 }
 
-function dayInMonth(day, month) {
-  if (!Number.isInteger(day) || day < 1 || day > 31) return null;
-  const [year, monthNumber] = month.split('-').map(Number);
-  const lastDay = new Date(Date.UTC(year, monthNumber, 0)).getUTCDate();
-  return Math.min(day, lastDay);
+export function withdrawalDate(ledger, card, month) {
+  const bill = ledger.values.get('bill:' + card + ':' + month);
+  if (bill?.paid && bill.date) return bill.date;
+  if (bill?.paid && bill.day) return scheduledDate(month, bill.day);
+  return scheduledDate(month, paymentDay(ledger, card), paymentHoliday(ledger, card));
+}
+
+const dayOf = date => date ? Number(date.slice(8)) : null;
+
+export function withdrawalDay(ledger, card, month) {
+  return dayOf(withdrawalDate(ledger, card, month));
 }
 
 export function purchases(ledger, card) {
@@ -136,14 +144,16 @@ export function incomeForMonth(ledger, month) {
     if (rule.kind === 'salary' && month < salaryStart) continue;
     if (!appliesToMonth(rule, month)) continue;
     const id = key.slice('income:'.length);
-    items.set(id, {id, title: rule.title, kind: rule.kind, amount: rule.amount,
-      day: dayInMonth(rule.day, month), received: false});
+    const date = scheduledDate(month, rule.day, rule.holiday);
+    items.set(id, {id, month, title: rule.title, kind: rule.kind, amount: rule.amount,
+      date, day: dayOf(date), received: false});
   }
   // 入金済みの金額は、定期収入の変更や削除後もその月の記録として保持する。
   for (const [key, value] of ledger.values) {
     if (!key.startsWith('receipt:') || !key.endsWith(':' + month) || !value?.received) continue;
     const id = key.split(':')[1];
-    items.set(id, {id, ...value, day: value.day ?? items.get(id)?.day ?? null});
+    const date = value.date ?? scheduledDate(month, value.day) ?? items.get(id)?.date ?? null;
+    items.set(id, {...value, id, month, date, day: dayOf(date)});
   }
   return [...items.values()];
 }
@@ -154,17 +164,19 @@ export function bankPayments(ledger, month) {
   for (const [key, rule] of recurringRules(ledger)) {
     if (rule.card !== 'bank' || !appliesToMonth(rule, month)) continue;
     const id = 'bank-' + key.slice('recurring:'.length);
-    items.set(id, {id, title: rule.title, amount: rule.amount, day: dayInMonth(rule.day, month), paid: false});
+    const date = scheduledDate(month, rule.day, rule.holiday);
+    items.set(id, {id, month, title: rule.title, amount: rule.amount, date, day: dayOf(date), paid: false});
   }
   for (const [key, bill] of ledger.values) {
     if (!key.startsWith('bill:bank-') || !key.endsWith(':' + month) || !bill.paid) continue;
     const id = key.split(':')[1];
-    items.set(id, {id, ...bill, day: bill.day ?? items.get(id)?.day ?? null});
+    const date = bill.date ?? scheduledDate(month, bill.day) ?? items.get(id)?.date ?? null;
+    items.set(id, {...bill, id, month, date, day: dayOf(date)});
   }
   return [...items.values()];
 }
 
-export function payments(ledger, card, month) {
+export function payments(ledger, card, ...requestedMonths) {
   if (isCardDeleted(ledger, card)) return [];
   const months = new Map();
   const add = (month, amount) => months.set(month, (months.get(month) || 0) + amount);
@@ -175,7 +187,9 @@ export function payments(ledger, card, month) {
   for (const [, purchase] of purchases(ledger, card)) {
     for (const row of purchase.rows) add(row.month, row.amount);
   }
-  if (month && !months.has(month)) add(month, 0);
+  for (const month of requestedMonths) {
+    if (month && !months.has(month)) add(month, 0);
+  }
   const rules = recurringRules(ledger).filter(([, rule]) => rule.card === card);
   return [...months].sort(([a], [b]) => a.localeCompare(b)).map(([month, installments]) => {
     const recurring = rules.reduce((sum, [, rule]) => sum + (appliesToMonth(rule, month) ? rule.amount : 0), 0);
@@ -205,25 +219,31 @@ export function balance(ledger) {
 
 export function summary(ledger, month) {
   const bank = balance(ledger);
-  const income = incomeForMonth(ledger, month);
+  // 請求月と実際の入出金月を区別し、月をまたぐ予定も移動先で一度だけ集計する。
+  const months = [shiftMonth(month, -1), month, shiftMonth(month, 1)];
+  const inMonth = item => (item.date?.slice(0, 7) ?? item.month) === month;
+  const byDate = (a, b) => (a.date ?? '9999').localeCompare(b.date ?? '9999');
+  const income = months.flatMap(date => incomeForMonth(ledger, date)).filter(inMonth).sort(byDate);
   const incoming = income.reduce((sum, item) => sum + (item.received ? 0 : item.amount), 0);
-  const direct = bankPayments(ledger, month);
+  const direct = months.flatMap(date => bankPayments(ledger, date)).filter(inMonth).sort(byDate);
   let due = direct.reduce((sum, item) => sum + (item.paid ? 0 : item.amount), 0);
-  let missing = 0;
+  const charges = [];
   const rows = cardIds(ledger).map(card => {
-    const all = payments(ledger, card, month);
-    const current = all.find(row => row.month === month);
-    const amount = current.bill?.amount ?? current.planned;
-    if (!current.bill?.paid) due += amount;
-    if (!current.bill) missing++;
+    const all = payments(ledger, card, ...months);
     const unpaid = all.reduce((sum, row) => sum + (row.bill?.paid ? 0 : row.installments), 0);
-    const day = current.bill?.paid ? current.bill.day : null;
-    return {card, amount, unpaid, day: day ?? withdrawalDay(ledger, card, month), ...current};
+    const bills = months.map(source => {
+      const item = all.find(row => row.month === source);
+      const date = withdrawalDate(ledger, card, source);
+      return {...item, card, date, day: dayOf(date), amount: item.bill?.amount ?? item.planned};
+    });
+    charges.push(...bills.filter(inMonth));
+    return {...bills[1], unpaid};
   });
-  // 同じ引き落とし日のカードは、登録順のまま表示する。
-  rows.sort((a, b) => (a.day ?? 32) - (b.day ?? 32));
+  rows.sort(byDate);
+  const missing = new Set(charges.filter(row => !row.bill).map(row => row.card)).size;
+  for (const row of charges) if (!row.bill?.paid) due += row.amount;
   const forecast = bank === null ? null : bank + incoming - due;
-  return {bank, due, missing, rows, direct, income, incoming, forecast};
+  return {bank, due, missing, rows, charges, direct, income, incoming, forecast};
 }
 
 // 将来月の見込みは、現在の銀行残高に今月から対象月までの未反映分を加減する。
@@ -251,9 +271,10 @@ export function balanceTimeline(ledger, info) {
       title: item.title, day: item.day, delta: -item.amount, settled: item.paid,
       status: item.paid ? '支払い済み' : '口座引き落とし'
     })),
-    ...info.rows.filter(row => row.amount !== 0).map(row => ({
+    ...info.charges.filter(row => row.amount !== 0).map(row => ({
       title: cardName(ledger, row.card), day: row.day, delta: -row.amount, settled: row.bill?.paid,
-      status: row.bill?.paid ? '支払い済み' : row.bill ? 'カード引き落とし' : 'カード引き落とし（暫定）'
+      status: row.bill?.paid ? '支払い済み' : row.bill ? 'カード引き落とし' : 'カード引き落とし（暫定）',
+      source: row.month
     }))
   ];
   // 同日は入金を先に表示し、日付が未設定の予定は末尾にまとめる。
