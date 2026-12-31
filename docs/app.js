@@ -203,6 +203,11 @@ function render() {
   main.innerHTML = selected ? details() : home();
 }
 
+function paymentAmount(bill, amount) {
+  const title = bill ? '請求総額' : '支払い予定（暫定）';
+  return '<small>' + title + '</small><strong>' + money(amount) + '</strong>';
+}
+
 function home() {
   const info = summary(ledger, month);
   const now = month === monthNow();
@@ -210,7 +215,7 @@ function home() {
   const rows = info.rows.map(({card, bill, amount, unpaid}) =>
     '<button type="button" class="card-row" data-action="detail" data-value="' + card + '">' +
     '<span><strong>' + label(card) + '</strong></span>' +
-    '<span><small>' + (bill ? '請求総額' : '支払い予定') + '</small><strong>' + money(amount) + '</strong></span>' +
+    '<span>' + paymentAmount(bill, amount) + '</span>' +
     '<span><small>分割・ボーナス残高</small>' + money(unpaid) + '</span>' +
     '<span><span class="badge ' + (bill?.paid ? '' : 'pending') + '">' +
     (bill?.paid ? '支払い済み' : bill ? '未払い' : '請求額未入力') + '</span></span><span class="chevron">›</span></button>'
@@ -237,8 +242,9 @@ function details() {
   }
   const rows = all.map(({month: date, planned, bill}) =>
     '<div class="row"><div><strong>' + period(date) + '</strong> ' +
-    (bill?.paid ? '<span class="badge">支払い済み</span>' : '') + '<br><small>分割・ボーナス ' + money(planned) +
-    '</small></div><div><small>請求総額</small><br><strong>' + money(bill?.amount ?? null) + '</strong></div>' +
+    (bill?.paid ? '<span class="badge">支払い済み</span>' : '') +
+    (bill ? '<br><small>分割・ボーナス ' + money(planned) + '</small>' : '<br><small>請求額未入力</small>') +
+    '</div><div class="payment-amount">' + paymentAmount(bill, bill?.amount ?? planned) + '</div>' +
     '<div class="actions">' + (bill?.paid ? btn('undo', '支払いを取消', date) :
       btn('bill', bill ? '修正' : '請求を入力', date) + (bill ? btn('paid', '支払い済みにする', date, 'primary') : '')) +
     '</div></div>').join('');
