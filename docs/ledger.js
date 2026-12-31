@@ -94,6 +94,19 @@ export function cardName(ledger, card) {
   return ledger.values.get('card:' + card) || 'カード ' + card;
 }
 
+export function paymentDay(ledger, card) {
+  const day = ledger.values.get('payment-day:' + card);
+  return Number.isInteger(day) && day >= 1 && day <= 31 ? day : null;
+}
+
+export function withdrawalDay(ledger, card, month) {
+  const day = paymentDay(ledger, card);
+  if (day === null) return null;
+  const [year, monthNumber] = month.split('-').map(Number);
+  const lastDay = new Date(Date.UTC(year, monthNumber, 0)).getUTCDate();
+  return Math.min(day, lastDay);
+}
+
 export function purchases(ledger, card) {
   return [...ledger.values].filter(([key, value]) => key.startsWith('purchase:') && value?.card === card);
 }
@@ -174,7 +187,9 @@ export function summary(ledger, month) {
     if (!current.bill?.paid) due += amount;
     if (!current.bill) missing++;
     const unpaid = all.reduce((sum, row) => sum + (row.bill?.paid ? 0 : row.installments), 0);
-    return {card, amount, unpaid, ...current};
+    return {card, amount, unpaid, day: withdrawalDay(ledger, card, month), ...current};
   });
+  // 同じ引き落とし日のカードは、登録順のまま表示する。
+  rows.sort((a, b) => (a.day ?? 32) - (b.day ?? 32));
   return {bank, due, missing, rows, direct, forecast: bank === null ? null : bank - due};
 }

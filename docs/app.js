@@ -1,5 +1,6 @@
 import {cardIds, deletedCardIds, isCardDeleted, monthNow, shiftMonth, schedule, change, merge, cardName,
-  purchases, payments, bankEntry, balance, summary, validMonth, yen, recurringRules, bankPayments} from './ledger.js?v=3';
+  purchases, payments, bankEntry, balance, summary, validMonth, yen, recurringRules, bankPayments,
+  paymentDay, withdrawalDay} from './ledger.js?v=4';
 import {readStatement} from './csv.js';
 import {Drive} from './drive.js';
 
@@ -10,6 +11,7 @@ const dialog = $('dialog');
 const fields = $('fields');
 const money = value => value === null ? '未入力' : value.toLocaleString('ja-JP') + '円';
 const period = value => value.slice(0, 4) + '年' + Number(value.slice(5)) + '月';
+const dayLabel = day => day === null ? '未設定' : day + '日';
 const esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 const btn = (action, text, value = '', style = '') =>
@@ -169,6 +171,7 @@ dialog.addEventListener('cancel', event => {
 
 function describe(key, value) {
   if (key === 'bank') return '銀行残高 ' + money(value.amount);
+  if (key.startsWith('payment-day:')) return '支払日 ' + dayLabel(value);
   if (key.startsWith('deleted-card:')) return value ? '削除する' : '復元する';
   if (key.startsWith('recurring:')) return value ? value.title + '・' + money(value.amount) +
     '・' + period(value.start) + 'から' + (value.end ? period(value.end) + 'まで' : '') : '削除';
@@ -222,9 +225,10 @@ function home() {
   const info = summary(ledger, month);
   const now = month === monthNow();
   const forecast = info.forecast === null ? '—' : money(info.forecast);
-  const rows = info.rows.map(({card, bill, amount, unpaid}) =>
+  const rows = info.rows.map(({card, bill, amount, unpaid, day}) =>
     '<button type="button" class="card-row" data-action="detail" data-value="' + card + '">' +
-    '<span><strong>' + label(card) + '</strong></span>' +
+    '<span><strong>' + label(card) + '</strong><small>' +
+    (day === null ? '支払日未設定' : '引き落とし ' + Number(month.slice(5)) + '月' + day + '日') + '</small></span>' +
     '<span>' + paymentAmount(bill, amount) + '</span>' +
     '<span><small>分割・ボーナス残高</small>' + money(unpaid) + '</span>' +
     '<span><span class="badge ' + (bill?.paid ? '' : 'pending') + '">' +
@@ -259,22 +263,24 @@ function bankPaymentList(items) {
 
 function details() {
   const all = payments(ledger, selected, month);
-  const rows = all.map(({month: date, planned, installments, recurring, bill}) =>
-    '<div class="row"><div><strong>' + period(date) + '</strong> ' +
+  const rows = all.map(({month: date, planned, installments, recurring, bill}) => {
+    const day = withdrawalDay(ledger, selected, date);
+    return '<div class="row"><div><strong>' + period(date) + (day === null ? '' : day + '日') + '</strong> ' +
     (bill?.paid ? '<span class="badge">支払い済み</span>' : '') +
     (bill ? '<br><small>分割・ボーナス ' + money(installments) + '</small>' : '<br><small>請求額未入力</small>') +
     (recurring ? '<br><small>定期支払い ' + money(recurring) + '</small>' : '') +
     '</div><div class="payment-amount">' + paymentAmount(bill, bill?.amount ?? planned) + '</div>' +
     '<div class="actions">' + (bill?.paid ? btn('undo', '支払いを取消', date) :
       btn('bill', bill ? '修正' : '請求を入力', date) + (bill ? btn('paid', '支払い済みにする', date, 'primary') : '')) +
-    '</div></div>').join('');
+    '</div></div>';
+  }).join('');
   const list = purchases(ledger, selected).map(([key, p]) =>
     '<div class="row"><div><strong>' + esc(p.title) + '</strong><br><small>' +
     period(p.rows[0].month) + 'から ' + p.rows.length + '回・合計 ' + money(p.rows.reduce((sum, row) => sum + row.amount, 0)) +
     '</small></div>' + btn('purchase', '修正', key) + '</div>').join('');
   const rules = recurringRules(ledger).filter(([, rule]) => rule.card === selected);
   return '<div class="toolbar">' + btn('back', '‹ 一覧へ', '', 'plain') + btn('purchase', '＋ 支払い予定', '', 'primary') +
-    '</div><div class="section-head row"><h1>' + label(selected) + '</h1>' + btn('rename', '名称変更') + '</div>' +
+    '</div><div class="section-head row"><h1>' + label(selected) + '</h1>' + btn('rename', 'カード設定') + '</div>' +
     '<section class="panel"><h2>月別の請求と予定</h2>' + rows + '</section>' +
     '<section class="panel"><div class="row"><h2>定期支払い</h2>' + btn('recurring', '＋ 追加') +
     '</div>' + recurringList(rules) + '</section>' +
@@ -322,22 +328,44 @@ function paymentDialog(date, undo, directId) {
   update();
 }
 
+function paymentDayField(name, day) {
+  const options = Array.from({length: 31}, (_, index) => {
+    const value = index + 1;
+    const title = value === 31 ? '月末' : dayLabel(value);
+    return '<option value="' + value + '"' + (value === day ? ' selected' : '') + '>' + title + '</option>';
+  });
+  return '<label class="day-setting">支払日<select name="' + name + '">' +
+    '<option value="">未設定</option>' + options.join('') + '</select></label>';
+}
+
 function settings() {
   const ids = cardIds(ledger);
   const names = ids.map((id, index) => '<div class="row card-setting">' +
     field('card' + id, 'カード ' + (index + 1), cardName(ledger, id), 'text', 'maxlength="24"') +
+    paymentDayField('day' + id, paymentDay(ledger, id)) +
     btn('delete-card', '削除', id, 'negative') + '</div>').join('');
   const deleted = deletedCardIds(ledger).map(id => '<div class="row deleted-card"><span>' +
     label(id) + '</span>' + btn('restore-card', '復元', id) + '</div>').join('');
-  modal('設定', '<h3>クレジットカード</h3>' + names +
+  modal('設定', '<h3>クレジットカード</h3>' +
+    '<p class="muted">毎月の支払日を選びます。該当日がない月は月末に表示します。</p>' + names +
     '<div id="newCardFields"></div>' +
     btn('add-card', '＋ クレジットカードを追加') +
     (deleted ? '<h3>削除済みのカード</h3>' + deleted : '') +
     '<h3>定期支払い</h3>' + recurringList(recurringRules(ledger)) + btn('recurring', '＋ 定期支払いを追加'), data => {
     const updates = ids.map(id => ['card:' + id, data.get('card' + id).trim()])
       .filter(([key, value]) => value !== cardName(ledger, key.slice(5)));
-    for (const name of data.getAll('newCard')) updates.push(['card:' + crypto.randomUUID(), name.trim()]);
     if (updates.some(([, value]) => !value)) throw new Error('カード名を入力してください。');
+    for (const id of ids) {
+      const day = Number(data.get('day' + id)) || null;
+      if (day !== paymentDay(ledger, id)) updates.push(['payment-day:' + id, day]);
+    }
+    const newDays = data.getAll('newDay');
+    for (const [index, name] of data.getAll('newCard').entries()) {
+      if (!name.trim()) throw new Error('カード名を入力してください。');
+      const id = crypto.randomUUID();
+      updates.push(['card:' + id, name.trim()]);
+      if (newDays[index]) updates.push(['payment-day:' + id, Number(newDays[index])]);
+    }
     if (!updates.length) return dialog.close();
     return save(updates);
   });
@@ -357,7 +385,9 @@ function deleteCardDialog(id) {
 
 function showNewCard() {
   const container = $('newCardFields');
-  container.insertAdjacentHTML('beforeend', field('newCard', '新しいカード名', '', 'text', 'maxlength="24"'));
+  container.insertAdjacentHTML('beforeend', '<div class="row card-setting">' +
+    field('newCard', '新しいカード名', '', 'text', 'maxlength="24"') +
+    paymentDayField('newDay', null) + '</div>');
   container.lastElementChild.querySelector('input').focus();
 }
 
@@ -589,8 +619,10 @@ document.addEventListener('click', async event => {
       $('error').textContent = 'カード名を入力して保存してから、もう一度操作してください。';
       return;
     }
-    if ($('newCardFields') && cardIds(ledger).some(id => form.elements['card' + id].value !== cardName(ledger, id))) {
-      $('error').textContent = 'カード名の変更を先に保存してください。';
+    if ($('newCardFields') && cardIds(ledger).some(id =>
+      form.elements['card' + id].value !== cardName(ledger, id) ||
+      (Number(form.elements['day' + id].value) || null) !== paymentDay(ledger, id))) {
+      $('error').textContent = 'カード設定の変更を先に保存してください。';
       return;
     }
     if (action === 'delete-card') return deleteCardDialog(value);

@@ -131,6 +131,8 @@ input[type=checkbox], input[type=radio] { width: 18px; min-height: 18px; accent-
 #fields .row + .row { margin-top: 2px; }
 #fields .row label { margin: 8px 0; }
 #fields .card-setting { gap: 10px; }
+#fields .card-setting .day-setting { flex: 0 0 104px; }
+.day-setting select { padding-inline: 9px; }
 #fields .card-setting button { margin-bottom: 8px; min-height: 46px; flex-shrink: 0; }
 #fields .deleted-card { align-items: center; padding: 6px 0; }
 .deleted-card span { overflow-wrap: anywhere; }
@@ -168,6 +170,9 @@ fieldset legend { padding: 0 5px; }
   #fields .row:has(input[type=month]) label { min-width: 122px; }
   .section-head { margin-top: 22px; }
   dialog form { padding: 18px; }
+  #fields .card-setting { gap: 6px; }
+  #fields .card-setting .day-setting { flex-basis: 88px; }
+  #fields .card-setting button { padding-inline: 9px; }
   .welcome { margin: 3vh auto; }
   .muted, small { font-size: .82rem; }
 }
