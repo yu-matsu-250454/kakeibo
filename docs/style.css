@@ -80,6 +80,14 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 }
 .panel, .welcome, .notice { padding: 24px; }
 .panel + .panel, .notice { margin-top: 16px; }
+.cash-panel { margin-top: 16px; }
+.cash-panel > .row > strong { font-size: 1.3rem; margin-right: auto; }
+.cash-panel > .row > .actions { margin-top: 0; }
+.cash-panel details { margin-top: 14px; }
+.cash-panel summary { cursor: pointer; color: var(--green); font-weight: 600; }
+.cash-panel details .row { margin-top: 12px; }
+.cash-panel details strong { margin-left: auto; white-space: nowrap; }
+#fields [hidden] { display: none; }
 .card-row {
   display: grid;
   grid-template-columns: 1.15fr 1fr 1fr .8fr auto;
@@ -188,6 +196,9 @@ fieldset legend { padding: 0 5px; }
   .timeline .after { grid-column: 2 / -1; font-size: .92rem; }
   .timeline strong { font-size: .94rem; }
   .panel .row { flex-wrap: wrap; }
+  .cash-panel > .row > strong { margin-right: 0; }
+  .cash-panel > .row > .actions { width: 100%; }
+  .cash-panel .actions button { flex: 1; padding-inline: 6px; font-size: .92rem; }
   .section-head { flex-wrap: wrap; gap: 8px; }
   .section-head .actions button { font-size: .88rem; padding-inline: 10px; }
   .income-row .actions { margin-top: 0; }

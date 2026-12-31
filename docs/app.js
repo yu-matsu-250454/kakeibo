@@ -1,7 +1,7 @@
 import {cardIds, deletedCardIds, isCardDeleted, monthNow, shiftMonth, schedule, change, merge, cardName,
   purchases, payments, bankEntry, balance, projectedSummary, validMonth, yen, recurringRules, bankPayments,
   paymentDay, paymentHoliday, withdrawalDate, salaryStart, incomeRules, incomeForMonth, appliesToMonth,
-  balanceTimeline} from './ledger.js?v=7';
+  balanceTimeline, cashBalance, cashEntry, cashTransactions, cashDelta} from './ledger.js?v=9';
 import {readStatement} from './csv.js';
 import {Drive} from './drive.js';
 
@@ -26,6 +26,8 @@ const amount = (name, title, value = '', min = 0) => field(name, title, value, '
   'inputmode="numeric" step="1" min="' + min + '" max="999999999999"');
 const label = card => esc(cardName(ledger, card));
 const paymentSource = card => card === 'bank' ? '銀行口座' : label(card);
+const cashTypes = {spend: '現金支出', receive: '現金収入', withdraw: '銀行から引き出し', deposit: '銀行へ預け入れ'};
+const cashLabel = item => cashTypes[item.type] + (item.title ? '・' + item.title : '');
 const clientKey = 'kakeibo.client.' + location.pathname;
 let drive, ledger, month = monthNow(), selected, onSubmit, busy = false, pending, warning, timer;
 let messageTimer, account, authClient;
@@ -175,6 +177,9 @@ dialog.addEventListener('cancel', event => {
 
 function describe(key, value) {
   if (key === 'bank') return '銀行残高 ' + money(value.amount);
+  if (key === 'cash') return '手持ち現金 ' + money(value.amount);
+  if (key.startsWith('cash-move:')) return value ? dateLabel(value.date) + '・' + cashLabel(value) +
+    '・' + money(value.amount) + (value.reflected ? '・銀行残高に反映済み' : '') : '削除';
   if (key.startsWith('income:')) return value ? value.title + '・' + money(value.amount) +
     '・' + period(value.start) + '・入金日 ' + dayLabel(value.day) + '・' + holidayLabel(value.holiday) : '削除';
   if (key.startsWith('receipt:')) return value.title + '・' + money(value.amount) +
@@ -214,6 +219,7 @@ function render() {
       ledger.conflicts.map(({key, choices}, i) => {
         const [type, card, date] = key.split(':');
         const title = type === 'bank' ? '銀行残高' : type === 'purchase' ? '支払い予定' :
+          type === 'cash' || type === 'cash-move' ? '手持ち現金' :
           type === 'income' || type === 'receipt' ? '収入' + (date ? '・' + period(date) : '') :
           type === 'recurring' || card.startsWith('bank-') ? '定期支払い' :
           label(card) + (date ? '・' + period(date) : '');
@@ -290,11 +296,29 @@ function home() {
     '<strong>' + period(month) + '</strong>' + btn('next', '›', '', 'arrow') + '</div>' +
     (!now ? btn('today', '今月に戻る') : info.rows.length ? btn('purchase', '＋ 支払い予定', '', 'primary') :
       btn('settings', 'カードを追加', '', 'primary')) + '</div>' +
-    balancePanel(info, currentMonth) + timelinePanel(info, currentMonth) + incomePanel(info.income) +
+    balancePanel(info, currentMonth) + cashPanel() + timelinePanel(info, currentMonth) + incomePanel(info.income) +
     '<div class="section-head row"><h2>カード別の支払い</h2>' +
     (info.rows.length ? btn('initial', '初期設定', '', 'plain') : '') +
     '</div><section class="card-list">' + (rows || '<p class="panel">設定からカードを追加または復元できます。</p>') +
     '</section>' + bankPaymentList(info.direct);
+}
+
+function cashPanel() {
+  const cash = cashBalance(ledger);
+  const rows = cashTransactions(ledger)
+    .filter(([, item]) => item.date.startsWith(month + '-'))
+    .sort(([, a], [, b]) => b.date.localeCompare(a.date))
+    .map(([key, item]) => {
+      const delta = cashDelta(item);
+      return '<div class="row"><div><small>' + dateLabel(item.date) + '</small><br>' +
+        esc(cashLabel(item)) + '</div><strong>' + (delta > 0 ? '+' : '') + money(delta) +
+        '</strong>' + btn('cash-remove', '取消', key) + '</div>';
+    }).join('');
+  const records = rows ? '<details><summary>' + Number(month.slice(5)) + '月の現金取引</summary>' + rows + '</details>' : '';
+  return '<section class="panel cash-panel"><div class="row"><h2>手持ち現金</h2><strong class="' +
+    (cash < 0 ? 'negative' : '') + '">' + money(cash) + '</strong><div class="actions">' +
+    btn('cash', cash === null ? '残高を入力' : '残高を更新') +
+    (cash === null ? '' : btn('cash-add', '＋ 現金取引', '', 'primary')) + '</div></div>' + records + '</section>';
 }
 
 function incomePanel(items) {
@@ -350,6 +374,60 @@ function details() {
     '</div>' + recurringList(rules) + '</section>' +
     (list ? '<section class="panel"><h2>登録した買い物</h2>' + list + '</section>' : '') +
     '<div class="section-head">' + btn('initial', '初期設定の支払い予定を確認') + '</div>';
+}
+
+function cashDialog() {
+  modal('手持ち現金の入力', amount('cashBalance', '現在の手持ち現金（円）', cashBalance(ledger)) +
+    '<p class="muted">登録済みの現金取引を含めた、今の手持ち金額を入力します。</p>',
+    data => save([['cash', cashEntry(ledger, Number(data.get('cashBalance')))]]));
+}
+
+function cashTransactionDialog() {
+  const now = new Date();
+  const today = monthNow() + '-' + String(now.getDate()).padStart(2, '0');
+  const options = Object.entries(cashTypes).map(([key, title]) =>
+    '<option value="' + key + '">' + title + '</option>').join('');
+  modal('現金取引を追加',
+    '<label>種類<select name="type">' + options + '</select></label>' +
+    field('date', '取引日', today, 'date', 'min="2000-01-01" max="' + today + '"') +
+    amount('amount', '金額（円）', '', 1) +
+    field('title', 'メモ（任意）', '', 'text', 'maxlength="50"', false) +
+    '<label class="check" id="cashReflected"><input type="checkbox" name="reflected">銀行残高に反映済み</label>' +
+    '<div class="money-row"><span>取引後の手持ち現金</span><strong id="cashAfter"></strong></div>' +
+    '<div class="money-row" id="cashBank"><span>取引後の銀行残高</span><strong id="bankAfter"></strong></div>',
+    async data => {
+      const item = {type: data.get('type'), date: data.get('date'), amount: Number(data.get('amount')),
+        title: data.get('title').trim(), reflected: data.has('reflected')};
+      if (!yen(item.amount) || item.amount <= 0) throw new Error('金額を確認してください。');
+      if (cashBalance(ledger) + cashDelta(item) < 0) throw new Error('手持ち現金が不足しています。残高を確認してください。');
+      if (isTransfer() && balance(ledger) === null) throw new Error('先に銀行残高を入力してください。');
+      await save([['cash-move:' + crypto.randomUUID(), item]]);
+      if (!pending) month = item.date.slice(0, 7);
+    });
+  const isTransfer = () => ['withdraw', 'deposit'].includes(form.elements.type.value);
+  const preview = () => {
+    const transfer = isTransfer();
+    $('cashReflected').hidden = $('cashBank').hidden = !transfer;
+    form.elements.reflected.disabled = !transfer;
+    const delta = cashDelta({type: form.elements.type.value, amount: Number(form.elements.amount.value)});
+    const after = cashBalance(ledger) + delta;
+    $('cashAfter').textContent = money(after);
+    $('cashAfter').classList.toggle('negative', after < 0);
+    const bank = balance(ledger);
+    $('bankAfter').textContent = money(bank === null || form.elements.reflected.checked ? bank : bank - delta);
+  };
+  fields.oninput = preview;
+  fields.onchange = preview;
+  preview();
+}
+
+function removeCashTransaction(key) {
+  const item = ledger.values.get(key);
+  const included = item.reflected || ledger.values.get('cash').included.includes(key) ||
+    ledger.values.get('bank')?.included.includes(key);
+  const note = included ? '<p class="muted">手入力で反映済みの残高は、取消後に確認してください。</p>' : '';
+  modal('現金取引を取り消す', '<p>' + dateLabel(item.date) + '・' + esc(cashLabel(item)) +
+    '・' + money(item.amount) + '</p>' + note, () => save([[key, null]]), '取り消す');
 }
 
 function bankDialog() {
@@ -812,6 +890,9 @@ document.addEventListener('click', async event => {
     return paymentDialog(source, action === 'bank-undo', id);
   }
   if (action === 'bank') return bankDialog();
+  if (action === 'cash') return cashDialog();
+  if (action === 'cash-add') return cashTransactionDialog();
+  if (action === 'cash-remove') return removeCashTransaction(value);
   if (action === 'bill') return billDialog(value);
   if (action === 'paid' || action === 'undo') return paymentDialog(value, action === 'undo');
   if (action === 'purchase') return purchaseDialog(value);

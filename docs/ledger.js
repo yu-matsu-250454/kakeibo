@@ -198,9 +198,38 @@ export function payments(ledger, card, ...requestedMonths) {
   });
 }
 
+export function cashTransactions(ledger) {
+  return [...ledger.values].filter(([key, item]) => key.startsWith('cash-move:') && item);
+}
+
+export function cashDelta(item) {
+  return item.type === 'spend' || item.type === 'deposit' ? -item.amount : item.amount;
+}
+
+function bankDelta(key, entry) {
+  if (key.startsWith('bill:') && entry?.paid) return -entry.amount;
+  if (key.startsWith('receipt:') && entry?.received) return entry.amount;
+  if (key.startsWith('cash-move:') && (entry?.type === 'withdraw' || entry?.type === 'deposit')) {
+    return -cashDelta(entry);
+  }
+  return null;
+}
+
+// 手入力した残高の時点で反映済みの取引を記録し、後から二重に加減しない。
+export function cashEntry(ledger, amount) {
+  return {amount, included: cashTransactions(ledger).map(([key]) => key).sort()};
+}
+
+export function cashBalance(ledger) {
+  const cash = ledger.values.get('cash');
+  if (!cash) return null;
+  const included = new Set(cash.included);
+  return cashTransactions(ledger).reduce((total, [key, item]) =>
+    included.has(key) ? total : total + cashDelta(item), cash.amount);
+}
+
 export function bankEntry(ledger, amount) {
-  const included = [...ledger.values].filter(([key, value]) =>
-    (key.startsWith('bill:') && value?.paid) || (key.startsWith('receipt:') && value?.received));
+  const included = [...ledger.values].filter(([key, value]) => bankDelta(key, value) !== null);
   return {amount, included: included.map(([key]) => key).sort()};
 }
 
@@ -209,10 +238,10 @@ export function balance(ledger) {
   if (!bank) return null;
   // 削除されたカードの支払い済み記録も、実際の引き落としとして残す。
   let amount = bank.amount;
+  const included = new Set(bank.included);
   for (const [key, entry] of ledger.values) {
-    if (!entry || entry.reflected || bank.included.includes(key)) continue;
-    if (key.startsWith('bill:') && entry.paid) amount -= entry.amount;
-    if (key.startsWith('receipt:') && entry.received) amount += entry.amount;
+    if (!entry || entry.reflected || included.has(key)) continue;
+    amount += bankDelta(key, entry) ?? 0;
   }
   return amount;
 }
