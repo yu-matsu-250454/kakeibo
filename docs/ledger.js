@@ -1,0 +1,125 @@
+export const cards = ['1', '2', '3', '4', '5'];
+export const monthNow = () => {
+  const now = new Date();
+  return now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0');
+};
+
+export function shiftMonth(month, distance) {
+  const [year, index] = month.split('-').map(Number);
+  const offset = year * 12 + index - 1 + distance;
+  return Math.floor(offset / 12) + '-' + String(offset % 12 + 1).padStart(2, '0');
+}
+
+export const validMonth = value => /^20\d\d-(0[1-9]|1[0-2])$/.test(value);
+export const yen = value => Number.isSafeInteger(value) && Math.abs(value) <= 999999999999;
+
+export function schedule(start, amount, count) {
+  if (!validMonth(start) || !yen(amount) || !Number.isInteger(count) || count < 1 || count > 120) {
+    throw new Error('支払い月、金額、回数を確認してください。');
+  }
+  return Array.from({length: count}, (_, i) => ({month: shiftMonth(start, i), amount}));
+}
+
+export function emptyLedger() {
+  return {values: new Map(), heads: new Map(), conflicts: [], ids: new Set()};
+}
+
+export function change(ledger, updates) {
+  return {
+    id: crypto.randomUUID(),
+    time: new Date().toISOString(),
+    entries: updates.map(([key, value]) => ({key, value, parents: ledger.heads.get(key) || []}))
+  };
+}
+
+// 各項目の変更履歴から、後続の変更に置き換えられていない候補を求める。
+export function merge(events) {
+  const ledger = emptyLedger();
+  const versions = new Map();
+  const replaced = new Map();
+  for (const event of events) {
+    if (ledger.ids.has(event.id)) continue;
+    ledger.ids.add(event.id);
+    for (const entry of event.entries) {
+      const {key, parents, value} = entry;
+      if (!versions.has(key)) {
+        versions.set(key, new Map());
+        replaced.set(key, new Set());
+      }
+      const history = versions.get(key);
+      if (history.has(event.id)) throw new Error('同じ項目が重複しています。');
+      history.set(event.id, {id: event.id, time: event.time, value});
+      for (const parent of parents) replaced.get(key).add(parent);
+    }
+  }
+  for (const [key, history] of versions) {
+    const previous = replaced.get(key);
+    if ([...previous].some(id => !history.has(id))) {
+      throw new Error('同期に必要なファイルが揃っていません。再読み込みしてください。');
+    }
+    const current = [...history.values()].filter(item => !previous.has(item.id));
+    if (!current.length) throw new Error('変更履歴を確認してください。');
+    current.sort((a, b) => a.id.localeCompare(b.id));
+    ledger.heads.set(key, current.map(item => item.id));
+    const choices = [...new Map(current.map(item => [JSON.stringify(item.value), item])).values()];
+    if (choices.length > 1) ledger.conflicts.push({key, choices});
+    ledger.values.set(key, choices[0].value);
+  }
+  return ledger;
+}
+
+export function cardName(ledger, card) {
+  return ledger.values.get('card:' + card) || 'カード ' + card;
+}
+
+export function purchases(ledger, card) {
+  return [...ledger.values].filter(([key, value]) => key.startsWith('purchase:') && value?.card === card);
+}
+
+export function payments(ledger, card) {
+  const months = new Map();
+  const add = (month, amount) => months.set(month, (months.get(month) || 0) + amount);
+  for (const [key, value] of ledger.values) {
+    if (key.startsWith('initial:' + card + ':')) add(key.split(':')[2], value);
+    if (key.startsWith('bill:' + card + ':')) add(key.split(':')[2], 0);
+  }
+  for (const [, purchase] of purchases(ledger, card)) {
+    for (const row of purchase.rows) add(row.month, row.amount);
+  }
+  return [...months].sort(([a], [b]) => a.localeCompare(b)).map(([month, planned]) => ({
+    month, planned, bill: ledger.values.get('bill:' + card + ':' + month)
+  }));
+}
+
+export function bankEntry(ledger, amount) {
+  const included = [...ledger.values].filter(([key, value]) => key.startsWith('bill:') && value?.paid);
+  return {amount, included: included.map(([key]) => key).sort()};
+}
+
+export function balance(ledger) {
+  const bank = ledger.values.get('bank');
+  if (!bank) return null;
+  let amount = bank.amount;
+  for (const [key, bill] of ledger.values) {
+    if (key.startsWith('bill:') && bill?.paid && !bill.reflected && !bank.included.includes(key)) {
+      amount -= bill.amount;
+    }
+  }
+  return amount;
+}
+
+export function summary(ledger, month) {
+  const bank = balance(ledger);
+  let due = 0;
+  let missing = 0;
+  const rows = cards.map(card => {
+    const all = payments(ledger, card);
+    const current = all.find(row => row.month === month) || {planned: 0};
+    const amount = current.bill?.amount ?? current.planned;
+    if (!current.bill?.paid) due += amount;
+    if (!current.bill) missing++;
+    const unpaid = all.reduce((sum, row) => sum + (row.bill?.paid ? 0 : row.planned), 0);
+    return {card, amount, unpaid, ...current};
+  });
+  return {bank, due, missing, rows, forecast: bank === null ? null : bank - due};
+}

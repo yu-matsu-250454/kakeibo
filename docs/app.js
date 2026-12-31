@@ -1,0 +1,536 @@
+import {cards, monthNow, shiftMonth, schedule, change, merge, cardName, purchases,
+  payments, bankEntry, balance, summary, validMonth, yen} from './ledger.js';
+import {readStatement} from './csv.js';
+import {Drive} from './drive.js';
+
+const $ = id => document.getElementById(id);
+const main = $('main');
+const form = $('form');
+const dialog = $('dialog');
+const fields = $('fields');
+const money = value => value === null ? '未入力' : value.toLocaleString('ja-JP') + '円';
+const period = value => value.slice(0, 4) + '年' + Number(value.slice(5)) + '月';
+const esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;')
+  .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+const btn = (action, text, value = '', style = '') =>
+  '<button type="button" class="' + style + '" data-action="' + action + '" data-value="' + esc(value) + '">' + text + '</button>';
+const field = (name, title, value = '', type = 'number', extra = '') =>
+  '<label>' + title + '<input required type="' + type + '" name="' + name + '" value="' + esc(value) + '" ' + extra + '></label>';
+const amount = (name, title, value = '', min = 0) => field(name, title, value, 'number',
+  'inputmode="numeric" step="1" min="' + min + '" max="999999999999"');
+const label = card => esc(cardName(ledger, card));
+const clientKey = 'kakeibo.client.' + location.pathname;
+let drive, ledger, month = monthNow(), selected, onSubmit, busy = false, pending, warning, timer;
+let messageTimer, account, authClient;
+let history = [];
+
+function notify(message) {
+  clearTimeout(messageTimer);
+  $('status').textContent = message;
+  messageTimer = setTimeout(() => $('status').textContent = '', 4000);
+}
+
+function setup(message = '') {
+  const configured = localStorage.getItem(clientKey) || '';
+  $('tools').innerHTML = '';
+  main.innerHTML = '<section class="welcome"><h1>家計簿を開く</h1>' +
+    '<p>Google Driveに保存した家計簿を、スマホとPCで共有します。</p>' +
+    (message ? '<p class="negative">' + esc(message) + '</p>' : '') +
+    (configured ? btn('connect', 'Googleアカウントで接続', '', 'primary') : '') +
+    '<details ' + (configured ? '' : 'open') + '><summary>初回の接続設定</summary>' +
+    '<p>Google Cloudで作成したウェブ用のOAuthクライアントIDを入力してください。設定はこのブラウザに保存されます。</p>' +
+    field('clientId', 'クライアントID', configured, 'text', 'id="clientId" autocomplete="off" placeholder="…apps.googleusercontent.com"') +
+    btn('configure', '設定を保存', '', 'primary') + '</details></section>';
+}
+
+function connect() {
+  const clientId = localStorage.getItem(clientKey);
+  if (!window.google?.accounts?.oauth2) {
+    notify('Googleの認証を読み込んでいます。もう一度お試しください。');
+    return;
+  }
+  authClient = google.accounts.oauth2.initTokenClient({
+    client_id: clientId,
+    scope: 'https://www.googleapis.com/auth/drive.file',
+    callback: async response => {
+      if (response.error) return notify('Google Driveへのアクセスを許可してください。');
+      try {
+        const next = new Drive(response.access_token);
+        await next.connect();
+        if (!next.account || (account && next.account !== account)) throw new Error('同じGoogleアカウントで再接続してください。');
+        account = next.account;
+        drive = next;
+        await refresh(true);
+        clearInterval(timer);
+        timer = setInterval(() => {
+          if (!document.hidden && !dialog.open && !busy && !pending) refresh();
+        }, 45000);
+      } catch (error) {
+        if (ledger) notify(error.message);
+        else setup(error.message);
+      }
+    },
+    error_callback: () => notify('認証画面を開けませんでした。ポップアップを許可して再試行してください。')
+  });
+  authClient.requestAccessToken({prompt: account ? '' : 'select_account'});
+}
+
+function disconnect() {
+  clearInterval(timer);
+  if (drive?.token) google.accounts.oauth2.revoke(drive.token, () => {});
+  drive = ledger = account = warning = selected = pending = undefined;
+  history = [];
+  dialog.close();
+  fields.replaceChildren();
+  setup();
+}
+
+function lock(value) {
+  busy = value;
+  for (const button of document.querySelectorAll('button')) button.disabled = value;
+}
+
+async function refresh(show = false) {
+  if (!drive || busy || dialog.open) return;
+  lock(true);
+  try {
+    const next = await drive.read();
+    const seen = new Set(next.map(event => event.id));
+    if (history.some(event => !seen.has(event.id))) {
+      throw new Error('保存した変更がまだ表示されていません。再読み込みしてください。');
+    }
+    ledger = merge(next);
+    history = next;
+    warning = '';
+    if (show) notify('Google Driveと同期しました');
+  } catch (error) {
+    warning = error.message;
+    if (!ledger) throw error;
+  } finally {
+    lock(false);
+    if (ledger) render();
+  }
+}
+
+async function save(updates) {
+  const event = pending || change(ledger, updates);
+  pending = event;
+  try {
+    await drive.save(event);
+    history.push(event);
+    ledger = merge(history);
+    pending = undefined;
+    warning = '';
+    dialog.close();
+    notify('保存しました');
+  } catch (error) {
+    warning = error.message;
+    dialog.close();
+  }
+}
+
+function modal(title, html, submit, action = '保存する') {
+  $('title').textContent = title;
+  fields.oninput = fields.onchange = null;
+  fields.innerHTML = html;
+  $('error').textContent = '';
+  $('submit').textContent = action;
+  onSubmit = submit;
+  if (!dialog.open) dialog.showModal();
+  dialog.scrollTop = 0;
+}
+
+form.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (busy) return;
+  $('error').textContent = '';
+  lock(true);
+  try {
+    await onSubmit(new FormData(form));
+  } catch (error) {
+    $('error').textContent = error.message;
+  } finally {
+    lock(false);
+    if (!dialog.open) {
+      render();
+      if (!pending) refresh();
+    }
+  }
+});
+
+dialog.addEventListener('cancel', event => {
+  if (busy) event.preventDefault();
+});
+
+function describe(key, value) {
+  if (key === 'bank') return '銀行残高 ' + money(value.amount);
+  if (key.startsWith('bill:')) return money(value.amount) +
+    (value.paid ? value.reflected ? '・支払い済み（銀行残高に反映済み）' : '・支払い済み' : '・未払い');
+  if (key.startsWith('initial:')) return money(value);
+  if (key.startsWith('purchase:')) return value ? value.title + ' ' + value.rows.map(row => period(row.month) + ' ' + money(row.amount)).join('、') : '削除';
+  return String(value);
+}
+
+function conflictDialog(index) {
+  const {key, choices} = ledger.conflicts[index];
+  const html = choices.map((item, i) => '<label class="check"><input type="radio" name="choice" value="' + i +
+    '" required><span>' + esc(describe(key, item.value)) + '<br><small>' +
+    esc(new Date(item.time).toLocaleString('ja-JP')) + '</small></span></label>').join('');
+  modal('採用する変更を選択', html, data => save([[key, choices[Number(data.get('choice'))].value]]), 'この変更を採用');
+}
+
+function render() {
+  if (!ledger) return;
+  $('tools').innerHTML = btn('sync', '同期') + btn('settings', '設定') + btn('disconnect', 'ログアウト', '', 'plain');
+  if (!navigator.onLine || warning || pending) {
+    main.innerHTML = '<section class="notice"><h2>同期を確認してください</h2><p>' +
+      esc(!navigator.onLine ? 'インターネットに接続してください。' : warning) + '</p><div class="actions">' +
+      btn('connect', '再接続') + (pending ? btn('retry', '保存を再試行') : btn('sync', '再読み込み')) + '</div></section>';
+    return;
+  }
+  if (ledger.conflicts.length) {
+    main.innerHTML = '<section class="notice"><h2>同じ項目に異なる変更があります</h2>' +
+      ledger.conflicts.map(({key, choices}, i) => {
+        const [type, card, date] = key.split(':');
+        const title = type === 'bank' ? '銀行残高' : type === 'purchase' ? '支払い予定' :
+          label(card) + (date ? '・' + period(date) : '');
+        return '<div class="row"><div><strong>' + title + '</strong><p>' +
+          choices.map(item => esc(describe(key, item.value))).join(' / ') + '</p></div>' +
+          btn('resolve', '確認する', i) + '</div>';
+      }).join('') + '</section>';
+    return;
+  }
+  main.innerHTML = selected ? details() : home();
+}
+
+function home() {
+  const info = summary(ledger, month);
+  const now = month === monthNow();
+  const forecast = info.forecast === null ? '—' : money(info.forecast);
+  const rows = info.rows.map(({card, bill, amount, unpaid}) =>
+    '<button type="button" class="card-row" data-action="detail" data-value="' + card + '">' +
+    '<span><strong>' + label(card) + '</strong></span>' +
+    '<span><small>' + (bill ? '請求総額' : '支払い予定') + '</small><strong>' + money(amount) + '</strong></span>' +
+    '<span><small>分割・ボーナス残高</small>' + money(unpaid) + '</span>' +
+    '<span><span class="badge ' + (bill?.paid ? '' : 'pending') + '">' +
+    (bill?.paid ? '支払い済み' : bill ? '未払い' : '請求額未入力') + '</span></span><span class="chevron">›</span></button>'
+  ).join('');
+  return '<div class="toolbar"><div class="month">' + btn('prev', '‹', '', 'arrow') +
+    '<strong>' + period(month) + '</strong>' + btn('next', '›', '', 'arrow') + '</div>' +
+    (now ? btn('purchase', '＋ 支払い予定', '', 'primary') : btn('today', '今月に戻る')) + '</div>' +
+    (now ? '<section class="hero"><div><h1>今月の引き落とし後の見込み額' +
+    (info.missing ? '<span class="badge">暫定</span>' : '') + '</h1><div class="forecast ' +
+    (info.forecast < 0 ? 'negative' : '') + '">' + forecast + '</div><small>' +
+    (info.bank === null ? '銀行残高を入力してください' : info.missing ? info.missing + '社の請求総額が未入力です' : '全社の請求額を反映済み') +
+    '</small></div><div><div class="money-row"><span>銀行残高</span><strong>' + money(info.bank) + '</strong>' +
+    btn('bank', '入力') + '</div><div class="money-row"><span>今月の未払い請求・予定</span><strong>' +
+    money(info.due) + '</strong></div></div></section>' : '') +
+    '<div class="section-head row"><h2>カード別の支払い</h2>' + btn('initial', '初期設定', '', 'plain') +
+    '</div><section class="card-list">' + rows + '</section>';
+}
+
+function details() {
+  const all = payments(ledger, selected);
+  if (!all.some(row => row.month === month)) {
+    all.push({month, planned: 0});
+    all.sort((a, b) => a.month.localeCompare(b.month));
+  }
+  const rows = all.map(({month: date, planned, bill}) =>
+    '<div class="row"><div><strong>' + period(date) + '</strong> ' +
+    (bill?.paid ? '<span class="badge">支払い済み</span>' : '') + '<br><small>分割・ボーナス ' + money(planned) +
+    '</small></div><div><small>請求総額</small><br><strong>' + money(bill?.amount ?? null) + '</strong></div>' +
+    '<div class="actions">' + (bill?.paid ? btn('undo', '支払いを取消', date) :
+      btn('bill', bill ? '修正' : '請求を入力', date) + (bill ? btn('paid', '支払い済みにする', date, 'primary') : '')) +
+    '</div></div>').join('');
+  const list = purchases(ledger, selected).map(([key, p]) =>
+    '<div class="row"><div><strong>' + esc(p.title) + '</strong><br><small>' +
+    period(p.rows[0].month) + 'から ' + p.rows.length + '回・合計 ' + money(p.rows.reduce((sum, row) => sum + row.amount, 0)) +
+    '</small></div>' + btn('purchase', '修正', key) + '</div>').join('');
+  return '<div class="toolbar">' + btn('back', '‹ 一覧へ', '', 'plain') + btn('purchase', '＋ 支払い予定', '', 'primary') +
+    '</div><div class="section-head row"><h1>' + label(selected) + '</h1>' + btn('rename', '名称変更') + '</div>' +
+    '<section class="panel"><h2>月別の請求と予定</h2>' + rows + '</section>' +
+    (list ? '<section class="panel"><h2>登録した買い物</h2>' + list + '</section>' : '') +
+    '<div class="section-head">' + btn('initial', '初期設定の支払い予定を確認') + '</div>';
+}
+
+function bankDialog() {
+  modal('銀行残高の入力', amount('balance', '銀行で確認した現在の残高（円）', balance(ledger), -999999999999) +
+    '<p class="muted">支払い済みの請求を反映した、現在の残高を入力してください。</p>',
+    data => save([['bank', bankEntry(ledger, Number(data.get('balance')))]]));
+}
+
+function billDialog(date) {
+  const key = 'bill:' + selected + ':' + date;
+  const bill = ledger.values.get(key);
+  const plan = payments(ledger, selected).find(row => row.month === date)?.planned || 0;
+  modal(period(date) + 'の請求', '<p>' + label(selected) + '・分割とボーナスの予定 ' + money(plan) + '</p>' +
+    amount('amount', '一括払いを含む請求総額（円）', bill?.amount) +
+    '<p class="muted">請求がない月は0円を入力します。</p>',
+    data => save([[key, {amount: Number(data.get('amount')), paid: false, reflected: false}]]));
+}
+
+function paymentDialog(date, undo) {
+  const key = 'bill:' + selected + ':' + date;
+  const bill = ledger.values.get(key);
+  const bank = balance(ledger);
+  const included = ledger.values.get('bank')?.included.includes(key);
+  const intro = '<p>' + label(selected) + '・' + period(date) + '・' + money(bill.amount) + '</p>';
+  if (undo) {
+    return modal('支払いを取り消す', intro + '<p class="muted">請求を未払いに戻します。銀行残高を手入力で更新した場合は、残高も確認してください。</p>',
+      () => save([[key, {...bill, paid: false, reflected: false}]]), '取り消す');
+  }
+  if (bank === null) return bankDialog();
+  modal('支払い済みにする', intro +
+    '<label class="check"><input type="checkbox" name="reflected">銀行残高に反映済み</label>' +
+    '<p class="muted">引き落とし後の銀行残高を入力済みの場合に選択してください。</p>' +
+    '<div class="money-row"><span>処理後の銀行残高</span><strong id="after"></strong></div>',
+    data => save([[key, {...bill, paid: true, reflected: data.has('reflected')}]]), '支払い済みにする');
+  const checkbox = form.elements.reflected;
+  checkbox.checked = Boolean(included);
+  checkbox.disabled = Boolean(included);
+  const update = () => $('after').textContent = money(checkbox.checked ? bank : bank - bill.amount);
+  checkbox.onchange = update;
+  update();
+}
+
+function settings() {
+  modal('カードの名称', cards.map(card => field('card' + card, 'カード ' + card, cardName(ledger, card),
+    'text', 'maxlength="24"')).join(''), data => {
+    const updates = cards.map(card => ['card:' + card, data.get('card' + card).trim()])
+      .filter(([key, value]) => value !== cardName(ledger, key.split(':')[1]));
+    if (updates.some(([, value]) => !value)) throw new Error('カード名を入力してください。');
+    if (!updates.length) return dialog.close();
+    return save(updates);
+  });
+}
+
+function cardSelect(card) {
+  return '<label>カード<select name="card">' + cards.map(id =>
+    '<option value="' + id + '"' + (card === id ? ' selected' : '') + '>' + label(id) + '</option>').join('') + '</select></label>';
+}
+
+function scheduleEditor(rows, title, onSave) {
+  const html = rows.map((row, index) => '<div class="row">' +
+    field('month' + index, '支払い月', row.month, 'month', 'min="2000-01" max="2099-12"') +
+    amount('value' + index, '金額（円）', row.amount, -999999999999) + '</div>').join('');
+  modal(title, '<div class="money-row"><span>支払い合計</span><strong id="total"></strong></div>' + html, data => {
+    const values = rows.map((_, i) => ({month: data.get('month' + i), amount: Number(data.get('value' + i))}));
+    if (values.some(row => !validMonth(row.month) || !yen(row.amount))) throw new Error('月と金額を確認してください。');
+    if (new Set(values.map(row => row.month)).size !== values.length) throw new Error('同じ月が重複しています。');
+    return onSave(values.sort((a, b) => a.month.localeCompare(b.month)));
+  }, '確認して登録');
+  const update = () => $('total').textContent = money(rows.reduce((sum, _, i) => sum + Number(form.elements['value' + i].value), 0));
+  fields.oninput = update;
+  update();
+}
+
+function purchaseDialog(key) {
+  const previous = ledger.values.get(key);
+  const type = previous?.kind || '分割';
+  modal(previous ? '支払い予定の修正' : '支払い予定を追加',
+    cardSelect(previous?.card || selected || '1') + field('name', '買い物の名称', previous?.title, 'text', 'maxlength="50"') +
+    '<label>支払い方法<select name="kind"><option>分割</option><option>ボーナス</option></select></label>' +
+    '<div class="row">' + field('start', '最初の支払い月', previous?.rows[0].month || month, 'month') +
+    amount('monthly', '月額（円）', previous?.rows[0].amount, 1) + '</div>' +
+    field('count', '支払い回数', previous?.rows.length || 1, 'number', 'min="1" max="120"') +
+    (previous ? '<p class="muted">月ごとに調整した金額は、条件を変えなければ引き継ぎます。</p>' +
+    btn('remove', 'この予定を削除', key, 'plain negative') : ''), data => {
+    const card = data.get('card');
+    const title = data.get('name').trim();
+    const kind = data.get('kind');
+    if (!title) throw new Error('買い物の名称を入力してください。');
+    const count = kind === '分割' ? Number(data.get('count')) : 1;
+    const monthly = Number(data.get('monthly'));
+    const start = data.get('start');
+    const unchanged = previous && previous.kind === kind && previous.rows[0].month === start &&
+      previous.rows[0].amount === monthly && previous.rows.length === count;
+    const rows = unchanged ? previous.rows : schedule(start, monthly, count);
+    scheduleEditor(rows, '月別の予定を確認', values => {
+      if (values.some(row => row.amount <= 0)) throw new Error('支払い額は1円以上にしてください。');
+      return save([[key || 'purchase:' + crypto.randomUUID(), {card, title, kind, rows: values}]]);
+    });
+  }, '月別の予定を確認');
+  form.elements.kind.value = type;
+  const update = () => {
+    const bonus = form.elements.kind.value === 'ボーナス';
+    form.elements.count.disabled = bonus;
+    form.elements.count.closest('label').hidden = bonus;
+  };
+  form.elements.kind.onchange = update;
+  update();
+}
+
+function initialDialog() {
+  const card = selected || '1';
+  modal('初期設定の支払い予定', cardSelect(card) +
+    '<p class="muted">導入前の分割払い・ボーナス払いを登録します。毎月の請求は各カードの画面から入力します。</p>' +
+    '<div id="initialRows"></div><div class="actions">' + btn('initial-add', '月を追加') +
+    btn('import', 'CSVを取り込む') + '</div>', data => {
+    const id = data.get('card');
+    const rows = [...fields.querySelectorAll('[data-initial]')];
+    const values = rows.map(row => ({month: row.querySelector('[type=month]').value,
+      amount: Number(row.querySelector('[type=number]').value)}));
+    if (values.some(row => !validMonth(row.month) || !yen(row.amount))) throw new Error('月と金額を確認してください。');
+    if (new Set(values.map(row => row.month)).size !== values.length) throw new Error('同じ月が重複しています。');
+    const updates = values.map(row => ['initial:' + id + ':' + row.month, row.amount])
+      .filter(([key, value]) => value !== ledger.values.get(key));
+    if (!updates.length) return dialog.close();
+    return save(updates);
+  });
+  const show = () => {
+    const id = form.elements.card.value;
+    const rows = [...ledger.values].filter(([key]) => key.startsWith('initial:' + id + ':'))
+      .sort(([a], [b]) => a.localeCompare(b));
+    $('initialRows').replaceChildren();
+    for (const [key, value] of rows) addInitial(key.split(':')[2], value);
+    if (!rows.length) addInitial(month, 0);
+    fields.querySelector('[data-action=import]').hidden = id === '5';
+  };
+  form.elements.card.onchange = show;
+  show();
+}
+
+function addInitial(date, value) {
+  $('initialRows').insertAdjacentHTML('beforeend', '<div class="row" data-initial>' +
+    field('initialMonth', '支払い月', date, 'month', 'min="2000-01" max="2099-12"') +
+    amount('initialAmount', '合計（円）', value, -999999999999) + '</div>');
+}
+
+function importDialog(card) {
+  modal(cardName(ledger, card) + 'の初期設定', '<p class="muted">分割払いとボーナス払いだけを読み取ります。明細ファイルは端末内で処理します。</p>' +
+    field('file', 'カード会社のCSV', '', 'file', 'accept=".csv,text/csv"') +
+    field('start', '明細の支払い月', month, 'month'), async data => {
+    const bytes = await data.get('file').arrayBuffer();
+    const rows = readStatement(bytes, data.get('start'));
+    if (!rows.length) throw new Error('分割払い・ボーナス払いの明細はありませんでした。');
+    const hash = await crypto.subtle.digest('SHA-256', bytes);
+    const key = 'import:' + card + ':' + Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+    if (ledger.values.has(key)) throw new Error('このファイルはすでに登録されています。');
+    reviewStatement(card, rows, key);
+  }, '明細を確認');
+}
+
+function reviewStatement(card, rows, key) {
+  const seen = new Set();
+  const entries = rows.map((row, index) => {
+    const fingerprint = JSON.stringify([row.date, row.title, row.amount]);
+    const matches = purchases(ledger, card).filter(([, p]) =>
+      p.rows.some(item => item.month === row.month && item.amount === row.amount));
+    const duplicate = seen.has(fingerprint) || matches.length;
+    seen.add(fingerprint);
+    const choices = row.negative ? ['差し引く', '除外する'] : duplicate ? ['同じ取引としてまとめる', '別の取引として追加する'] : [];
+    return '<fieldset><legend>' + row.line + '行目・' + row.kind + '</legend><strong>' + esc(row.title) +
+      '</strong><p class="muted">利用日 ' + esc(row.date) + (row.original !== null ? '・利用額 ' + money(row.original) : '') +
+      '</p>' + (matches.length ? '<p class="muted">登録済みの候補 ' + matches.map(([, p]) => esc(p.title)).join('、') + '</p>' : '') +
+      (choices.length ? '<label>' + (row.negative ? 'マイナス金額の扱い' : '重複の候補') +
+      '<select required name="choice' + index + '"><option value="">選択してください</option>' +
+      choices.map((option, i) => '<option value="' + i + '">' + option + '</option>').join('') + '</select></label>' : '') +
+      '<div class="row">' + field('month' + index, '支払い月', row.month, 'month') +
+      amount('amount' + index, '月額（円）', row.amount, -999999999999) +
+      field('count' + index, '残り回数', row.count, 'number', 'min="1" max="120"') + '</div></fieldset>';
+  }).join('');
+  modal('明細を確認', '<p class="muted">支払い月・月額・今月分を含めた残り回数を確認してください。</p>' + entries, data => {
+    const months = new Map();
+    rows.forEach((row, index) => {
+      const choice = data.get('choice' + index);
+      if (row.negative ? choice === '1' : choice === '0') return;
+      const value = Number(data.get('amount' + index));
+      const count = Number(data.get('count' + index));
+      if (row.negative ? value >= 0 : value < 0) throw new Error('金額の符号を確認してください。');
+      for (const item of schedule(data.get('month' + index), value, count)) {
+        months.set(item.month, (months.get(item.month) || 0) + item.amount);
+      }
+    });
+    if (!months.size) return dialog.close();
+    const values = [...months].sort(([a], [b]) => a.localeCompare(b)).map(([month, amount]) => ({month, amount}));
+    scheduleEditor(values, '初期設定の月別合計', items => comparePlans(card, items, key));
+  }, '支払い予定を作成');
+  fields.onchange = event => {
+    if (!event.target.name.startsWith('choice')) return;
+    const index = Number(event.target.name.slice(6));
+    const skip = event.target.value === (rows[index].negative ? '1' : '0');
+    for (const input of event.target.closest('fieldset').querySelectorAll('input')) input.disabled = skip;
+  };
+}
+
+function comparePlans(card, rows, key) {
+  const updates = [[key, true]];
+  let html = '';
+  for (const {month, amount} of rows) {
+    const item = 'initial:' + card + ':' + month;
+    const old = ledger.values.get(item);
+    if (old !== undefined && old !== amount) {
+      html += '<fieldset><legend>' + period(month) + '・差額 ' + money(amount - old) + '</legend>' +
+        '<label class="check"><input type="radio" name="' + item + '" value="old" required>登録済み ' + money(old) + '</label>' +
+        '<label class="check"><input type="radio" name="' + item + '" value="new" required>CSV ' + money(amount) + '</label></fieldset>';
+    }
+    if (old !== amount) updates.push([item, amount]);
+  }
+  if (!html) return save(updates);
+  modal('採用する金額を選択', html, data => save(updates.filter(([item]) => data.get(item) !== 'old')), '登録する');
+}
+
+document.addEventListener('click', async event => {
+  const button = event.target.closest('[data-action]');
+  if (!button || busy) return;
+  const {action, value} = button.dataset;
+  if (action === 'configure') {
+    const id = $('clientId').value.trim();
+    if (!/^[\w-]+\.apps\.googleusercontent\.com$/.test(id)) return notify('ウェブ用クライアントIDを確認してください。');
+    localStorage.setItem(clientKey, id);
+    setup();
+    return;
+  }
+  if (action === 'connect') return connect();
+  if (action === 'disconnect') return disconnect();
+  if (action === 'close') return dialog.close();
+  if (action === 'sync') return refresh(true);
+  if (action === 'retry') {
+    lock(true);
+    await save();
+    lock(false);
+    render();
+    if (!pending) refresh();
+    return;
+  }
+  if (!ledger || warning || pending || !navigator.onLine) return;
+  if (action === 'resolve') return conflictDialog(Number(value));
+  if (action === 'settings' || action === 'rename') return settings();
+  if (action === 'bank') return bankDialog();
+  if (action === 'bill') return billDialog(value);
+  if (action === 'paid' || action === 'undo') return paymentDialog(value, action === 'undo');
+  if (action === 'purchase') return purchaseDialog(value);
+  if (action === 'remove') return modal('支払い予定を削除', '<p>この買い物の支払い予定を削除します。</p>',
+    () => save([[value, null]]), '削除する');
+  if (action === 'initial') return initialDialog();
+  if (action === 'initial-add') {
+    const dates = fields.querySelectorAll('input[type=month]');
+    const last = dates[dates.length - 1].value;
+    return addInitial(validMonth(last) ? shiftMonth(last, 1) : month, '');
+  }
+  if (action === 'import') return importDialog(form.elements.card.value);
+  if (action === 'detail') selected = value;
+  if (action === 'back') selected = undefined;
+  if (action === 'today') month = monthNow();
+  if (action === 'prev' || action === 'next') month = shiftMonth(month, action === 'prev' ? -1 : 1);
+  render();
+  window.scrollTo(0, 0);
+});
+
+window.addEventListener('offline', () => {
+  if (dialog.open && !busy) dialog.close();
+  render();
+});
+window.addEventListener('online', () => refresh());
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !pending) refresh();
+});
+setup();
+const identity = document.createElement('script');
+identity.src = 'https://accounts.google.com/gsi/client';
+identity.async = true;
+identity.onerror = () => notify('Googleの認証を読み込めません。接続を確認して再読み込みしてください。');
+document.head.append(identity);
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('./sw.js').catch(() => notify('アプリの登録に失敗しました。'));
+}
