@@ -1,4 +1,13 @@
-export const cards = ['1', '2', '3', '4', '5'];
+const defaultCards = ['1', '2', '3', '4', '5'];
+
+export function cardIds(ledger) {
+  const added = [...ledger.values.keys()]
+    .filter(key => key.startsWith('card:'))
+    .map(key => key.slice(5))
+    .filter(id => !defaultCards.includes(id))
+    .sort();
+  return [...defaultCards, ...added];
+}
 export const monthNow = () => {
   const now = new Date();
   return now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0');
@@ -76,7 +85,32 @@ export function purchases(ledger, card) {
   return [...ledger.values].filter(([key, value]) => key.startsWith('purchase:') && value?.card === card);
 }
 
-export function payments(ledger, card) {
+export function recurringRules(ledger) {
+  return [...ledger.values].filter(([key, value]) => key.startsWith('recurring:') && value);
+}
+
+export function appliesToMonth(rule, month) {
+  return rule.start <= month && (!rule.end || month <= rule.end) &&
+    (rule.interval === 'monthly' || month.slice(5) === rule.start.slice(5));
+}
+
+// 口座引き落としは定期支払いごとに独立した請求として記録する。
+export function bankPayments(ledger, month) {
+  const items = new Map();
+  for (const [key, rule] of recurringRules(ledger)) {
+    if (rule.card !== 'bank' || !appliesToMonth(rule, month)) continue;
+    const id = 'bank-' + key.slice('recurring:'.length);
+    items.set(id, {id, title: rule.title, amount: rule.amount, paid: false});
+  }
+  for (const [key, bill] of ledger.values) {
+    if (!key.startsWith('bill:bank-') || !key.endsWith(':' + month) || !bill.paid) continue;
+    const id = key.split(':')[1];
+    items.set(id, {id, ...bill});
+  }
+  return [...items.values()];
+}
+
+export function payments(ledger, card, month) {
   const months = new Map();
   const add = (month, amount) => months.set(month, (months.get(month) || 0) + amount);
   for (const [key, value] of ledger.values) {
@@ -86,9 +120,13 @@ export function payments(ledger, card) {
   for (const [, purchase] of purchases(ledger, card)) {
     for (const row of purchase.rows) add(row.month, row.amount);
   }
-  return [...months].sort(([a], [b]) => a.localeCompare(b)).map(([month, planned]) => ({
-    month, planned, bill: ledger.values.get('bill:' + card + ':' + month)
-  }));
+  if (month && !months.has(month)) add(month, 0);
+  const rules = recurringRules(ledger).filter(([, rule]) => rule.card === card);
+  return [...months].sort(([a], [b]) => a.localeCompare(b)).map(([month, installments]) => {
+    const recurring = rules.reduce((sum, [, rule]) => sum + (appliesToMonth(rule, month) ? rule.amount : 0), 0);
+    return {month, installments, recurring, planned: installments + recurring,
+      bill: ledger.values.get('bill:' + card + ':' + month)};
+  });
 }
 
 export function bankEntry(ledger, amount) {
@@ -110,16 +148,17 @@ export function balance(ledger) {
 
 export function summary(ledger, month) {
   const bank = balance(ledger);
-  let due = 0;
+  const direct = bankPayments(ledger, month);
+  let due = direct.reduce((sum, item) => sum + (item.paid ? 0 : item.amount), 0);
   let missing = 0;
-  const rows = cards.map(card => {
-    const all = payments(ledger, card);
-    const current = all.find(row => row.month === month) || {planned: 0};
+  const rows = cardIds(ledger).map(card => {
+    const all = payments(ledger, card, month);
+    const current = all.find(row => row.month === month);
     const amount = current.bill?.amount ?? current.planned;
     if (!current.bill?.paid) due += amount;
     if (!current.bill) missing++;
-    const unpaid = all.reduce((sum, row) => sum + (row.bill?.paid ? 0 : row.planned), 0);
+    const unpaid = all.reduce((sum, row) => sum + (row.bill?.paid ? 0 : row.installments), 0);
     return {card, amount, unpaid, ...current};
   });
-  return {bank, due, missing, rows, forecast: bank === null ? null : bank - due};
+  return {bank, due, missing, rows, direct, forecast: bank === null ? null : bank - due};
 }
