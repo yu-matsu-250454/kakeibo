@@ -273,8 +273,14 @@ export function summary(ledger, month) {
   rows.sort(byDate);
   const missing = new Set(charges.filter(row => !row.bill).map(row => row.card)).size;
   for (const row of charges) if (!row.bill?.paid) due += row.amount;
+  // 単月の収支には確定済みの入出金も含める。残高の繰り越しや手持ち現金は含めない。
+  const total = items => items.reduce((sum, item) => sum + item.amount, 0);
+  const incomeTotal = total(income);
+  const expenseTotal = total(direct) + total(charges);
+  const net = incomeTotal - expenseTotal;
   const forecast = bank === null ? null : bank + (cash ?? 0) + incoming - due;
-  return {bank, cash, due, missing, rows, charges, direct, income, incoming, forecast};
+  return {bank, cash, due, missing, rows, charges, direct, income, incoming, forecast,
+    incomeTotal, expenseTotal, net};
 }
 
 // 現在の銀行残高と手持ち現金は一度だけ加え、将来月には各月の入出金差額を積み上げる。
@@ -311,7 +317,7 @@ export function balanceTimeline(ledger, info) {
   // 同日は入金を先に表示し、日付が未設定の予定は末尾にまとめる。
   entries.sort((a, b) => (a.day ?? 32) - (b.day ?? 32));
   // 月末見込みから全取引を戻すと、入金・支払い済みの金額も一度だけ反映できる。
-  const opening = info.forecast === null ? null : info.forecast - entries.reduce((sum, item) => sum + item.delta, 0);
+  const opening = info.forecast === null ? null : info.forecast - info.net;
   let running = opening;
   for (const entry of entries) {
     if (running !== null) running += entry.delta;

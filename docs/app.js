@@ -1,7 +1,7 @@
 import {cardIds, deletedCardIds, isCardDeleted, monthNow, shiftMonth, schedule, change, merge, cardName,
   purchases, payments, bankEntry, balance, projectedSummary, validMonth, yen, recurringRules, bankPayments,
   paymentDay, paymentHoliday, withdrawalDate, salaryStart, incomeRules, incomeForMonth, appliesToMonth,
-  balanceTimeline, cashBalance, cashEntry} from './ledger.js?v=10';
+  balanceTimeline, cashBalance, cashEntry} from './ledger.js?v=11';
 import {readStatement} from './csv.js';
 import {Drive} from './drive.js';
 
@@ -254,6 +254,16 @@ function balancePanel(info, currentMonth) {
     money(info.due) + '</strong></div></div></section>';
 }
 
+function monthlyPanel(info) {
+  const net = (info.net > 0 ? '+' : '') + money(info.net);
+  const badge = info.missing ? '<span class="badge pending">暫定</span>' : '';
+  const color = info.net < 0 ? 'negative' : info.net > 0 ? 'positive' : '';
+  return '<section class="panel monthly"><div><h2>' + Number(month.slice(5)) + '月の収支' + badge +
+    '</h2><strong class="' + color + '">' + net + '</strong></div>' +
+    '<div><small>収入合計</small><strong>' + money(info.incomeTotal) + '</strong></div>' +
+    '<div><small>支出合計</small><strong>' + money(info.expenseTotal) + '</strong></div></section>';
+}
+
 function timelinePanel(info, currentMonth) {
   const {opening, entries} = balanceTimeline(ledger, info);
   if (!entries.length) return '';
@@ -295,16 +305,15 @@ function home() {
     '<strong>' + period(month) + '</strong>' + btn('next', '›', '', 'arrow') + '</div>' +
     (!now ? btn('today', '今月に戻る') : info.rows.length ? btn('purchase', '＋ 支払い予定', '', 'primary') :
       btn('settings', 'カードを追加', '', 'primary')) + '</div>' +
-    balancePanel(info, currentMonth) + timelinePanel(info, currentMonth) + incomePanel(info.income) +
+    balancePanel(info, currentMonth) + monthlyPanel(info) + timelinePanel(info, currentMonth) + incomePanel(info) +
     '<div class="section-head row"><h2>カード別の支払い</h2>' +
     (info.rows.length ? btn('initial', '初期設定', '', 'plain') : '') +
     '</div><section class="card-list">' + (rows || '<p class="panel">設定からカードを追加または復元できます。</p>') +
     '</section>' + bankPaymentList(info.direct);
 }
 
-function incomePanel(items) {
-  const total = items.reduce((sum, item) => sum + item.amount, 0);
-  const rows = items.map(item => {
+function incomePanel(info) {
+  const rows = info.income.map(item => {
     const key = 'income:' + item.id;
     const kind = item.kind === 'temporary' ? '臨時収入' : '定期収入';
     const status = item.received ? '入金済み' : '入金予定';
@@ -315,7 +324,7 @@ function incomePanel(items) {
       kind + '・入金日 ' + dateLabel(item.date) + '・' + status + '</small></div><strong>' + money(item.amount) + '</strong>' +
       '<div class="actions">' + edit + action + '</div></div>';
   }).join('');
-  return '<div class="section-head row"><h2>収入' + (items.length ? ' ' + money(total) : '') + '</h2>' +
+  return '<div class="section-head row"><h2>収入' + (info.income.length ? ' ' + money(info.incomeTotal) : '') + '</h2>' +
     '<div class="actions">' + btn('income-regular', '＋ 定期収入') + btn('income-once', '＋ 臨時収入') +
     '</div></div>' + (rows ? '<section class="panel">' + rows + '</section>' : '');
 }

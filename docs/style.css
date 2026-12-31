@@ -108,6 +108,19 @@ summary { cursor: pointer; }
 .panel .money-row { padding: 13px 0; }
 .panel .money-row + .money-row { border-top: 1px solid var(--line); }
 .panel h2 { margin-bottom: 12px; }
+.monthly {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr 1fr;
+  align-items: center;
+  gap: 12px;
+  margin-top: 16px;
+  padding-block: 18px;
+}
+.monthly > div:not(:first-child) { text-align: right; }
+.monthly h2 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 1rem; }
+.monthly strong { display: block; font-size: 1.18rem; }
+.monthly > div:first-child strong { font-size: 1.65rem; }
+.monthly .positive { color: #176b47; }
 .timeline { margin-top: 16px; }
 .timeline h2 { margin-bottom: 4px; }
 .timeline ol { list-style: none; padding: 0; margin: 12px 0 0; }
@@ -184,6 +197,19 @@ fieldset legend { padding: 0 5px; }
   .card-row > span:nth-child(4) { grid-column: 1; grid-row: 2; text-align: left; }
   .card-row > span:nth-child(5) { grid-column: 3; grid-row: 1 / 3; }
   .panel, .welcome, .notice { padding: 18px; }
+  .monthly { grid-template-columns: 1fr 1fr; gap: 10px; }
+  .monthly > div:first-child {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
+  }
+  .monthly > div:first-child strong { font-size: 1.4rem; }
+  .monthly > div:nth-child(2) { text-align: left; }
   .timeline li { grid-template-columns: 3.6em minmax(0, 1fr) auto; gap: 2px 8px; }
   .timeline .after { grid-column: 2 / -1; font-size: .92rem; }
   .timeline strong { font-size: .94rem; }
